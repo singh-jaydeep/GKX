@@ -1041,6 +1041,144 @@ def _thomas_factor(diag, d, a_lo, a_up, e_lo, e_up, gdt) -> tuple[Any, ...]:
     return dinv, d, -gdt * lo, -gdt * up, *jax.tree.map(lambda a: -gdt * a, (el, eu))
 
 
+def _dense_blocks(blocks, e, k):
+    """``(c, s, l, N, N)`` per-Laguerre blocks [+ the z-local mirror ``e`` ``(s, k, k, N)``]
+    as dense ``(c, s, l // k, k N, k N)`` blocks (``k = 1``: no Laguerre coupling)."""
+    c, ns, nl, n, _ = blocks.shape
+    eye_k = jnp.eye(k, dtype=blocks.dtype)
+    x = blocks.reshape(c, ns, nl // k, k, n, n)
+    x = jnp.einsum("csbkij,kq->csbkiqj", x, eye_k)
+    if e is not None:
+        x = x + jnp.einsum("skqi,ij->skiqj", e, jnp.eye(n, dtype=x.dtype))[None, :, None]
+    return x.reshape(c, ns, nl // k, k * n, k * n)
+
+
+@jax.jit
+def _bcr_factor(diag, d, a_lo, a_up, e_lo, e_up, gdt) -> tuple[Any, ...]:
+    """Block cyclic reduction over Hermite for ``I - gdt S`` (the system ``_thomas_factor``
+    factors): log2(Nm) levels of parallel eliminations instead of Nm sequential ones.
+
+    Row ``m`` is ``L_m x_(m-1) + A_m x_m + U_m x_(m+1)`` with ``A_m = I - gdt diag_m`` and
+    ``L_m``, ``U_m`` = ``-gdt (a D + e)`` (``a_lo``, ``e_lo`` and ``a_up``, ``e_up`` at row
+    ``m``). Rows are padded to a power of two with identity rows. Each level eliminates the
+    odd rows; it keeps their inverses and its ``L``, ``U`` (level 0 in the structured form,
+    from ``d`` and the scalars, the coarser levels dense).
+    """
+    c, ns, nl, nm, n, _ = diag.shape
+    k = 1 if e_lo is None else nl
+    kn, b = k * n, nl // k
+    eye = jnp.eye(kn, dtype=diag.dtype)
+    size = 1 << max(1, int(np.ceil(np.log2(nm))))
+    pad = size - nm
+
+    def rows(f):  # (nm, ...) per row, padded with f's padding rule
+        return f
+
+    A = jnp.stack([eye - gdt * _dense_blocks(diag[:, :, :, m], None, k) for m in range(nm)])
+    A = jnp.concatenate([A, jnp.broadcast_to(eye, (pad, *A.shape[1:]))]) if pad else A
+
+    def coupling(a, e, m):  # -gdt (a D + e) at row m, dense
+        em = None if e is None else e[:, m]
+        return -gdt * _dense_blocks(a[:, :, :, m][..., None, None] * d[:, :, None], em, k)
+
+    zero_blk = jnp.zeros_like(A[0])
+    L = jnp.stack([coupling(a_lo, e_lo, m) for m in range(nm)] + [zero_blk] * pad)
+    U = jnp.stack([coupling(a_up, e_up, m) for m in range(nm)] + [zero_blk] * pad)
+    U = U.at[nm - 1].set(zero_blk)          # no row nm
+    L = L.at[0].set(zero_blk)               # no row -1
+
+    def mm(x, y):
+        return jnp.matmul(x, y, precision=_HI)
+
+    def shift_down(x):  # x[i] <- x[i - 1], zero at i = 0
+        return jnp.concatenate([jnp.zeros_like(x[:1]), x[:-1]])
+
+    levels = []
+    while A.shape[0] > 1:
+        inv = jnp.linalg.inv(A[1::2])                        # odd rows
+        Le, Ue, Lo, Uo = L[0::2], U[0::2], L[1::2], U[1::2]
+        alpha = mm(Le, shift_down(inv))                      # L_e A_(e-1)^-1
+        gamma = mm(Ue, inv)                                  # U_e A_(e+1)^-1
+        A_new = A[0::2] - mm(alpha, shift_down(Uo)) - mm(gamma, Lo)
+        L_new = -mm(alpha, shift_down(Lo))
+        U_new = -mm(gamma, Uo)
+        levels.append((inv, L, U) if levels else (inv,))      # level 0: structured L, U
+        A, L, U = A_new, L_new, U_new
+    final = jnp.linalg.inv(A[0])
+    structured = (d, -gdt * jnp.moveaxis(a_lo, 3, 0), -gdt * jnp.moveaxis(a_up, 3, 0),
+                  None if e_lo is None else -gdt * jnp.moveaxis(e_lo, 1, 0),
+                  None if e_up is None else -gdt * jnp.moveaxis(e_up, 1, 0))
+    return (tuple(levels), final, structured)
+
+
+def _bcr_solve(factors: tuple[Any, ...], x: jnp.ndarray) -> jnp.ndarray:
+    """``_bcr_factor``'s solve for every chain of ``x`` ``(c, s, l, m, N)``."""
+    levels, final, (d, lo, up, e_lo, e_up) = factors
+    c, ns, nl, nm, n = x.shape
+    kn = final.shape[-1]
+    b = nl * n // kn
+    size = levels[0][0].shape[0] * 2
+    r = jnp.moveaxis(x, 3, 0).reshape(nm, c, ns, b, kn)
+    if size > nm:
+        r = jnp.concatenate([r, jnp.zeros((size - nm, *r.shape[1:]), r.dtype)])
+
+    def mv(a, v):
+        return jnp.einsum("...ij,...j->...i", a, v, precision=_HI)
+
+    def pad_rows(a):  # per-row level-0 coefficients, padded with zero rows
+        return a if a.shape[0] == size else jnp.concatenate(
+            [a, jnp.zeros((size - a.shape[0], *a.shape[1:]), a.dtype)])
+
+    lo0, up0 = pad_rows(lo), pad_rows(up)
+    el0 = None if e_lo is None else pad_rows(e_lo)
+    eu0 = None if e_up is None else pad_rows(e_up)
+    up0 = up0.at[nm - 1].set(0)
+    lo0 = lo0.at[0].set(0)
+    if eu0 is not None:
+        eu0 = eu0.at[nm - 1].set(0)
+    if el0 is not None:
+        el0 = el0.at[0].set(0)
+
+    def structured(a, e, v, sel):  # (a D + e) v at level 0, rows ``sel``
+        w = v.reshape(*v.shape[:3], nl, n)
+        y = a[sel][..., None] * jnp.einsum("csij,rcslj->rcsli", d, w, precision=_HI)
+        if e is not None:
+            y = y + jnp.einsum("rskqn,rcsqn->rcskn", e[sel], w, precision=_HI)
+        return y.reshape(v.shape)
+
+    def shift_down(v):
+        return jnp.concatenate([jnp.zeros_like(v[:1]), v[:-1]])
+
+    def shift_up(v):
+        return jnp.concatenate([v[1:], jnp.zeros_like(v[:1])])
+
+    kept = []
+    for j, level in enumerate(levels):
+        inv = level[0]
+        y = mv(inv, r[1::2])
+        if j == 0:
+            even = slice(0, size, 2)
+            re = r[0::2] - structured(lo0, el0, shift_down(y), even) - structured(up0, eu0, y, even)
+        else:
+            _, L, U = level
+            re = r[0::2] - mv(L[0::2], shift_down(y)) - mv(U[0::2], y)
+        kept.append(y)
+        r = re
+    xs = mv(final, r[0])[None]
+    for j in reversed(range(len(levels))):
+        inv, y = levels[j][0], kept[j]
+        if j == 0:
+            odd = slice(1, size, 2)
+            rhs = structured(lo0, el0, xs, odd) + structured(up0, eu0, shift_up(xs), odd)
+        else:
+            _, L, U = levels[j]
+            rhs = mv(L[1::2], xs) + mv(U[1::2], shift_up(xs))
+        xo = y - mv(inv, rhs)
+        xs = jnp.stack([xs, xo], 1).reshape(2 * xs.shape[0], *xs.shape[1:])
+    out = xs[:nm].reshape(nm, c, ns, nl, n)
+    return jnp.moveaxis(out, 0, 3)
+
+
 def _thomas_solve(factors: tuple[Any, ...], x: jnp.ndarray) -> jnp.ndarray:
     """Block Thomas solve over Hermite for each chain of ``x`` ``(c, s, l, m, N)``.
 
@@ -1049,6 +1187,8 @@ def _thomas_solve(factors: tuple[Any, ...], x: jnp.ndarray) -> jnp.ndarray:
     matrix times all the chains' vectors per block, instead of one matrix-vector
     product per chain.
     """
+    if len(factors) == 3:  # a block cyclic reduction factor (_bcr_factor)
+        return _bcr_solve(factors, x)
     dinv, d, lo, up, e_lo, e_up = factors
     c, ns, nl, nm, n = x.shape
     shape = (c, ns, dinv.shape[3], -1)
@@ -1375,7 +1515,11 @@ def _factor_chunked(sel, e, gdt, chunk_bytes: float = 4e8):
 
 
 def _refactor_group(g: _ChainGroup, raw, gdt, rows_m, cols_m, dims) -> _ChainGroup:
-    factors = tuple(_factor_chunked(blocks, e, gdt) for blocks, e in raw)
+    if os.environ.get("GKX_CHAIN_SOLVER", "thomas") == "bcr":
+        factors = tuple(
+            _bcr_factor(*[jnp.asarray(x) for x in blocks], *e, gdt) for blocks, e in raw)
+    else:
+        factors = tuple(_factor_chunked(blocks, e, gdt) for blocks, e in raw)
     cap, dr, dc = _capacitance(factors, g.u, g.w, gdt, rows_m, cols_m, dims)
     return dataclasses.replace(g, factors=factors, cap=cap, dr=dr, dc=dc)
 
