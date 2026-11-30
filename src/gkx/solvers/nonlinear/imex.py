@@ -1515,7 +1515,11 @@ def _factor_chunked(sel, e, gdt, chunk_bytes: float = 4e8):
 
 
 def _refactor_group(g: _ChainGroup, raw, gdt, rows_m, cols_m, dims) -> _ChainGroup:
-    if os.environ.get("GKX_CHAIN_SOLVER", "thomas") == "bcr":
+    solver = os.environ.get("GKX_CHAIN_SOLVER", "thomas")
+    # "hybrid": cyclic reduction only for chains of more than one link, whose Thomas
+    # sweep is latency-bound; single-link groups are bandwidth-bound and BCR's dense
+    # coarse levels would multiply their memory.
+    if solver == "bcr" or (solver == "hybrid" and len(g.ky[0]) > 1):
         factors = tuple(
             _bcr_factor(*[jnp.asarray(x) for x in blocks], *e, gdt) for blocks, e in raw)
     else:
