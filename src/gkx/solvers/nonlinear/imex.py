@@ -8,6 +8,7 @@ and diagnostic IMEX paths.
 from __future__ import annotations
 
 import dataclasses
+import os
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -1041,29 +1042,50 @@ def _thomas_factor(diag, d, a_lo, a_up, e_lo, e_up, gdt) -> tuple[Any, ...]:
 
 
 def _thomas_solve(factors: tuple[Any, ...], x: jnp.ndarray) -> jnp.ndarray:
+    """Block Thomas solve over Hermite for each chain of ``x`` ``(c, s, l, m, N)``.
+
+    A factor whose chain axis has size 1 (a class of chains with one operator,
+    ``_share_chain_classes``) is applied to every chain of ``x`` at once: one
+    matrix times all the chains' vectors per block, instead of one matrix-vector
+    product per chain.
+    """
     dinv, d, lo, up, e_lo, e_up = factors
     c, ns, nl, nm, n = x.shape
     shape = (c, ns, dinv.shape[3], -1)
+    shared = dinv.shape[1] == 1 and c > 1
+    if shared:
+        dinv, d, lo, up = dinv[:, 0], d[0], lo[:, 0], up[:, 0]
 
     def off(a, e, v):  # (a D + e) v, D shared over Laguerre
-        y = a[..., None] * jnp.einsum("csij,cslj->csli", d, v, precision=_HI)
+        if shared:
+            y = a[None, ..., None] * jnp.einsum("sij,cslj->csli", d, v, precision=_HI)
+        else:
+            y = a[..., None] * jnp.einsum("csij,cslj->csli", d, v, precision=_HI)
         if e is not None:
             y = y + jnp.einsum("skqn,csqn->cskn", e, v, precision=_HI)
         return y
 
+    def mv(dm, v):
+        if shared:
+            return jnp.einsum("sbij,csbj->csbi", dm, v, precision=_HI)
+        return _mv(dm, v)
+
     def fwd(w, row):
         xm, dm, a, e = row
-        w = _mv(dm, (xm - off(a, e, w)).reshape(shape)).reshape(xm.shape)
+        w = mv(dm, (xm - off(a, e, w)).reshape(shape)).reshape(xm.shape)
         return w, w
 
     def bwd(o, row):
         wm, dm, a, e = row
-        o = wm - _mv(dm, off(a, e, o).reshape(shape)).reshape(wm.shape)
+        o = wm - mv(dm, off(a, e, o).reshape(shape)).reshape(wm.shape)
         return o, o
 
     zero = jnp.zeros((c, ns, nl, n), x.dtype)
-    _, w = jax.lax.scan(fwd, zero, (jnp.moveaxis(x, 3, 0), dinv, lo, e_lo))
-    _, out = jax.lax.scan(bwd, zero, (w, dinv, up, e_up), reverse=True)
+    # Unrolling fuses several Hermite steps per kernel: the sweep is a chain of
+    # small dependent steps, bound by their latency rather than by memory.
+    unroll = int(os.environ.get("GKX_THOMAS_UNROLL", "1"))
+    _, w = jax.lax.scan(fwd, zero, (jnp.moveaxis(x, 3, 0), dinv, lo, e_lo), unroll=unroll)
+    _, out = jax.lax.scan(bwd, zero, (w, dinv, up, e_up), reverse=True, unroll=unroll)
     return jnp.moveaxis(out, 0, 3)
 
 
@@ -1493,6 +1515,58 @@ def _capacitance(factors, u, wq, gdt, rows_m, cols_m, dims):
     return cap, dr.astype(dtype), dc.astype(dtype)
 
 
+def _share_chain_classes(idx, probed, nz: int, rate_tol: float):
+    """Chains of one length that differ only by a small z-diagonal share one factor.
+
+    Within each chain-length group, chains whose probed stiff blocks agree off the
+    z-diagonal (``D``, the off-z-diagonal entries of the diagonal blocks and the
+    ladder scalars, to 1e-6 of their largest entry) and whose z-diagonals agree
+    within ``rate_tol`` (a rate, well below 1 / dt) form a class. Each class becomes
+    its own group, factored once from its first chain; the other chains' z-diagonal
+    difference ``delta`` is returned, to be taken out of the implicit operator and
+    treated explicitly (hyperdiffusion is the chain-dependent part, at rates of
+    order 1e-2 against 1e2-1e3 for streaming and end damping).
+
+    Returns the new ``idx`` and ``probed`` and, per new group, ``(ky, kx, deltas)``
+    with ``deltas`` per species group ``(chains, s, gl, gm, N)``.
+    """
+    new_idx, new_probed, remainders = [], [], []
+    for (k, x), (s_parts, u_cols) in zip(idx, probed):
+        c, n = k.shape[0], k.shape[1] * nz
+        ii = np.arange(n)
+        keys, zds = [], []
+        for diag, d, a_lo, a_up in s_parts:
+            off = diag.copy()
+            off[..., ii, ii] = 0
+            keys += [off.reshape(c, -1), d.reshape(c, -1), a_lo.reshape(c, -1),
+                     a_up.reshape(c, -1)]
+            zds.append(diag[..., ii, ii].reshape(c, -1))
+        key, zd = np.concatenate(keys, 1), np.concatenate(zds, 1)
+        tol_key = 1e-6 * max(float(np.abs(key).max()), 1e-300)
+        reps: list[int] = []
+        label = np.empty(c, int)
+        for i in range(c):
+            for r_i, r in enumerate(reps):
+                if (np.abs(key[i] - key[r]).max() <= tol_key
+                        and np.abs(zd[i] - zd[r]).max() <= rate_tol):
+                    label[i] = r_i
+                    break
+            else:
+                label[i] = len(reps)
+                reps.append(i)
+        for r_i, r in enumerate(reps):
+            members = np.flatnonzero(label == r_i)
+            new_idx.append((k[members], x[members]))
+            parts = [tuple(a[r:r + 1] for a in part) for part in s_parts]
+            cols = [tuple(a[:, members] for a in u_f) for u_f in u_cols]
+            new_probed.append((parts, cols))
+            deltas = tuple(
+                np.ascontiguousarray(diag[members][..., ii, ii] - diag[r][None][..., ii, ii])
+                for diag, *_ in s_parts)
+            remainders.append((k[members], x[members], deltas))
+    return new_idx, new_probed, remainders
+
+
 def build_chain_implicit_linear(
     split_rhs: Callable[[jnp.ndarray, jnp.ndarray], jnp.ndarray],
     fields: Callable[[jnp.ndarray], jnp.ndarray],
@@ -1540,10 +1614,11 @@ def build_chain_implicit_linear(
         keyed += (getattr(coll, "key")(zero, zero_f),)
     bits = np.asarray(modes, bool).tobytes()
     counts = None if moments is None else tuple(map(tuple, moments))
+    share = os.environ.get("GKX_SHARE_CHAIN_FACTORS", "0") == "1"
     reuse = (
         None
         if None in keyed
-        else (*keyed, shape, dt, scheme, dtype, check_tol, bits, counts)
+        else (*keyed, shape, dt, scheme, dtype, check_tol, bits, counts, share)
     )
     if reuse in _FACTORS:
         return _FACTORS[reuse]
@@ -1642,6 +1717,11 @@ def build_chain_implicit_linear(
     probed = _probe_stiff_blocks(
         idx, probe_s, probe_u, zero, zero_f, act, rows_m, spec, dims
     )
+    remainders: list = []
+    if share:
+        # Chains with one operator up to a small z-diagonal share one factor; the
+        # difference goes to the explicit side (well below 1 / dt).
+        idx, probed, remainders = _share_chain_classes(idx, probed, nz, 0.1 / float(dt))
     built = [
         _factor_chain_group(
             k,
@@ -1665,8 +1745,28 @@ def build_chain_implicit_linear(
     for k, x in idx:
         mask[k, x] = True
     on = jnp.asarray(mask, dtype)[None, None, None, :, :, None]
+    linear = lin
+    if remainders:
+        moved = [
+            (ky, kx, tuple(jnp.asarray(dl, dtype) for dl in deltas))
+            for ky, kx, deltas in remainders
+            if any(np.abs(dl).max() > 0 for dl in deltas)
+        ]
+        ixs = [_ix(sp, gl, gm) for sp, (gl, gm) in zip(spec, dims)]
+
+        def linear(v):  # L minus the z-diagonal parts moved to the explicit side
+            out = lin(v)
+            for ky, kx, deltas in moved:
+                xg = _gather(ky, kx, v)
+                corr = jnp.zeros_like(xg)
+                for dl, ix in zip(deltas, ixs):
+                    corr = corr.at[ix].set(dl * xg[ix])
+                corr = jnp.moveaxis(corr.reshape(*corr.shape[:4], ky.shape[1], nz), 0, 3)
+                out = out.at[:, :, :, ky, kx, :].add(-corr)
+            return out
+
     op = ChainImplicitLinear(
-        tuple(groups), tuple(shape), float(dt), scheme, rows_m, cols_m, lin, spec, dims
+        tuple(groups), tuple(shape), float(dt), scheme, rows_m, cols_m, linear, spec, dims
     )
     # One solve's residual certifies every structural assumption at once
     # (Hermite tridiagonality, z-local fields, the chain partition).
@@ -1674,7 +1774,7 @@ def build_chain_implicit_linear(
 
     def residual(op):  # only the solved rows: ky < 0 rows are rebuilt
         y = op.solve(r)
-        return float(jnp.linalg.norm(on * (y - gdt * lin(y) - r)) / jnp.linalg.norm(r))
+        return float(jnp.linalg.norm(on * (y - gdt * op.linear(y) - r)) / jnp.linalg.norm(r))
 
     err = residual(op)
     # Refine (one more linear apply and solve per stage) only where needed:
