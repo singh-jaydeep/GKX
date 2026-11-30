@@ -1038,6 +1038,9 @@ def _thomas_factor(diag, d, a_lo, a_up, e_lo, e_up, gdt) -> tuple[Any, ...]:
     _, dinv = jax.lax.scan(
         step, zero, (jnp.moveaxis(diag, 3, 0), lo, back(up), el, back(eu))
     )
+    # Stored (c, i, m, s, b, j): the physical order XLA gives the inverses inside
+    # the time-step loop, so passing them in is free instead of a full relayout copy.
+    dinv = jnp.transpose(dinv, (1, 4, 0, 2, 3, 5))
     return dinv, d, -gdt * lo, -gdt * up, *jax.tree.map(lambda a: -gdt * a, (el, eu))
 
 
@@ -1361,6 +1364,7 @@ def _thomas_solve(factors: tuple[Any, ...], x: jnp.ndarray) -> jnp.ndarray:
     if len(factors) == 3:  # a block cyclic reduction factor (_bcr_factor)
         return _bcr_solve(factors, x)
     dinv, d, lo, up, e_lo, e_up = factors
+    dinv = jnp.transpose(dinv, (2, 0, 3, 4, 1, 5))  # stored (c, i, m, s, b, j)
     c, ns, nl, nm, n = x.shape
     shape = (c, ns, dinv.shape[3], -1)
     shared = dinv.shape[1] == 1 and c > 1
@@ -1726,7 +1730,7 @@ def _factor_chunked(sel, e, gdt, chunk_bytes: float = 4e8):
     parts = np.array_split(
         np.arange(c), int(min(c, max(1, -(-sum(b.nbytes for b in sel) // chunk_bytes))))
     )
-    axes, full = (1, 0, 1, 1), cast(Any, None)  # chain axis of dinv, D, lo, up
+    axes, full = (0, 0, 1, 1), cast(Any, None)  # chain axis of dinv, D, lo, up
     for ix in parts:
         a, b = int(ix[0]), int(ix[-1]) + 1
         fac = _thomas_factor(*[jnp.asarray(x[a:b]) for x in sel], *e, gdt)
@@ -2166,7 +2170,8 @@ def build_chain_implicit_linear(
     r = on * jnp.asarray(rng.normal(size=shape) + 1j * rng.normal(size=shape), dtype)
 
     def residual(op):  # only the solved rows: ky < 0 rows are rebuilt
-        y = op.solve(r)
+        # Compiled: run eagerly, the factor's layout changes would be real copies.
+        y = jax.jit(lambda o, x: o.solve(x))(op, r)
         return float(jnp.linalg.norm(on * (y - gdt * op.linear(y) - r)) / jnp.linalg.norm(r))
 
     err = residual(op)
