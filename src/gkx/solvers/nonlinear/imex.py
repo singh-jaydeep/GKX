@@ -1188,13 +1188,15 @@ class DenseChainFactor:
     For species whose implicit terms couple ``m`` to ``m +- 2`` (the magnetic
     drifts), ``S`` is block-tridiagonal in ``M`` with ``K x K`` blocks,
     ``K = 2 Nl N``, ordered ``(m parity, l, links * z)``. ``sinv`` holds the
-    dense Schur inverses ``(c, s, Mn, K, K)``. ``lo``/``up`` hold the
+    dense Schur inverses ``(Mn, c, s, K, K)``. ``lo``/``up`` hold the
     off-diagonal blocks of ``I - gdt S`` (row ``M`` from ``M - 1``/``M + 1``) as
     four parity sub-blocks each, stored by their ``kinds`` (``_compact``): an
     ``m +- 1`` sub-block is streaming (full in z within one ``l``) plus the
     z-local mirror, an ``m +- 2`` sub-block the z-local drift, ``m +- 3`` zero.
     """
 
+    # Stored with the Hermite-pair axis first, the order the solve scans in:
+    # moving it per solve copies the whole factor.
     sinv: jnp.ndarray
     lo: tuple
     up: tuple
@@ -1289,12 +1291,17 @@ def _dense_factor(a, lo, up, gdt):
     return jnp.moveaxis(sinv, 0, 2), lo, up
 
 
-def _dense_factor_chunked(blocks, gl, gdt, chunk_bytes: float = 2e9) -> DenseChainFactor:
+def _dense_kinds(blocks, gl: int) -> tuple:
+    """``_classify`` of the host off-diagonal blocks ``(a, lo, up)``: once per build."""
+    _a, lo_h, up_h = blocks
+    tol = 1e-6 * max(float(np.abs(lo_h).max()), float(np.abs(up_h).max()), 1e-300)
+    return (_classify(lo_h, gl, tol), _classify(up_h, gl, tol))
+
+
+def _dense_factor_chunked(blocks, gl, kinds, gdt, chunk_bytes: float = 2e9) -> DenseChainFactor:
     """``DenseChainFactor`` over chain slices of the host blocks, into preallocated
     outputs: the dense off-diagonal blocks live only per slice."""
-    a_h, lo_h, up_h = blocks
-    tol = 1e-6 * max(float(np.abs(lo_h).max()), float(np.abs(up_h).max()), 1e-300)
-    kinds = (_classify(lo_h, gl, tol), _classify(up_h, gl, tol))
+    a_h = blocks[0]
     c = a_h.shape[0]
     parts = np.array_split(
         np.arange(c), int(min(c, max(1, -(-sum(b.nbytes for b in blocks) // chunk_bytes)))))
@@ -1304,18 +1311,20 @@ def _dense_factor_chunked(blocks, gl, gdt, chunk_bytes: float = 2e9) -> DenseCha
         sinv, lo, up = _dense_factor(*[jnp.asarray(x[a:b]) for x in blocks], gdt)
         fac = (sinv, _compact(lo, kinds[0], gl), _compact(up, kinds[1], gl))
         del lo, up
+        fac = jax.tree.map(lambda x: jnp.moveaxis(x, 2, 0), fac)  # (Mn, c, ...)
         if len(parts) == 1:
             return DenseChainFactor(*fac, kinds, gl)
         if full is None:
-            full = jax.tree.map(lambda x: jnp.zeros((c, *x.shape[1:]), x.dtype), fac)
-        full = jax.tree.map(lambda f, x, a=a: _put(f, x, a, 0), full, fac)
+            full = jax.tree.map(
+                lambda x: jnp.zeros((x.shape[0], c, *x.shape[2:]), x.dtype), fac)
+        full = jax.tree.map(lambda f, x, a=a: _put(f, x, a, 1), full, fac)
     return DenseChainFactor(*full, kinds, gl)
 
 
 def _dense_solve(fac: DenseChainFactor, x: jnp.ndarray) -> jnp.ndarray:
     """``DenseChainFactor`` solve for every chain of ``x`` ``(c, s, l, m, N)``."""
     c, ns, nl, nm, n = x.shape
-    mn = fac.sinv.shape[2]
+    mn = fac.sinv.shape[0]
     xp = jnp.pad(x, ((0, 0),) * 3 + ((0, 2 * mn - nm), (0, 0)))
     xp = jnp.moveaxis(xp.reshape(c, ns, nl, mn, 2, n), 2, 4).reshape(c, ns, mn, -1)
     unroll = min(mn, int(os.environ.get("GKX_THOMAS_UNROLL", "1")))
@@ -1331,10 +1340,10 @@ def _dense_solve(fac: DenseChainFactor, x: jnp.ndarray) -> jnp.ndarray:
         y = wm - _mv(sm, _capply(k_up, um, y, fac.gl))
         return y, y
 
-    mv = lambda a: jax.tree.map(lambda t: jnp.moveaxis(t, 2, 0), a)  # noqa: E731
     zero = jnp.zeros_like(xp[:, :, 0])
-    _, w = jax.lax.scan(fwd, zero, (mv(xp), mv(fac.sinv), mv(fac.lo)), unroll=unroll)
-    _, y = jax.lax.scan(bwd, zero, (w, mv(fac.sinv), mv(fac.up)), reverse=True, unroll=unroll)
+    xs = jnp.moveaxis(xp, 2, 0)  # the right-hand side is small: move it, not the factor
+    _, w = jax.lax.scan(fwd, zero, (xs, fac.sinv, fac.lo), unroll=unroll)
+    _, y = jax.lax.scan(bwd, zero, (w, fac.sinv, fac.up), reverse=True, unroll=unroll)
     y = jnp.moveaxis(y, 0, 2).reshape(c, ns, mn, 2, nl, n)
     return jnp.moveaxis(y, 4, 2).reshape(c, ns, nl, 2 * mn, n)[:, :, :, :nm]
 
@@ -1679,7 +1688,7 @@ def _factor_chain_group(
     for gi, (sp, (gl, gm)) in enumerate(zip(spec, dims)):
         e: Any = [None, None]
         if dense and gi in dense:
-            raw.append((dense[gi], ("dense", gl)))
+            raw.append((dense[gi], ("dense", gl, _dense_kinds(dense[gi], gl))))
         elif e_mirror is not None and sp[0] in e_mirror[0]:
             e = [
                 jnp.tile(a[np.array(sp)][:, :gm, :gl, :gl], k.shape[1])
@@ -1739,7 +1748,7 @@ def _refactor_group(g: _ChainGroup, raw, gdt, rows_m, cols_m, dims) -> _ChainGro
     # coarse levels would multiply their memory.
     bcr = solver == "bcr" or (solver == "hybrid" and len(g.ky[0]) > 1)
     factors = tuple(
-        _dense_factor_chunked(blocks, e[1], gdt) if isinstance(e, tuple)
+        _dense_factor_chunked(blocks, e[1], e[2], gdt) if isinstance(e, tuple)
         else _bcr_factor(*[jnp.asarray(x) for x in blocks], *e, gdt) if bcr
         else _factor_chunked(blocks, e, gdt)
         for blocks, e in raw
