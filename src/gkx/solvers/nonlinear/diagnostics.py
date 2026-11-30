@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import os
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -856,8 +857,17 @@ def stiff_linear_split(
     mirror = jnp.asarray(fast * float(terms.mirror)).reshape(-1, 1, 1, 1, 1, 1)
     off = dict(curvature=0.0, gradb=0.0, diamagnetic=0.0, collisions=0.0, nonlinear=0.0)
     implicit_terms = dataclasses.replace(terms, mirror=mirror, **off)
+    no_drift = implicit_terms
+    if os.environ.get("GKX_IMPLICIT_DRIFT", "0") == "1":
+        # The fast species' magnetic drifts couple m to m +- 2 with coefficients
+        # ~ m k_perp, so their explicit bound sets dt at high Nm and k_perp.
+        implicit_terms = dataclasses.replace(
+            implicit_terms,
+            curvature=jnp.asarray(fast * float(terms.curvature)).reshape(-1, 1, 1, 1, 1, 1),
+            gradb=jnp.asarray(fast * float(terms.gradb)).reshape(-1, 1, 1, 1, 1, 1),
+        )
     mirror_terms = dataclasses.replace(
-        implicit_terms,
+        no_drift,
         streaming=0.0,
         hypercollisions=0.0,
         hyperdiffusion=0.0,
