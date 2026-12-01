@@ -8,13 +8,14 @@ and diagnostic IMEX paths.
 from __future__ import annotations
 
 import dataclasses
+import os
 import jax
 import jax.numpy as jnp
 import numpy as np
 from dataclasses import dataclass
 from functools import partial
 from solvax import KrylovSolution, gmres, linear_solve
-from typing import Any, Callable, Sequence, cast
+from typing import Any, Callable, NamedTuple, Sequence, cast
 from gkx.solvers.linear.implicit import (
     ImplicitSolveStats,
     _GmresStatus,
@@ -1037,33 +1038,369 @@ def _thomas_factor(diag, d, a_lo, a_up, e_lo, e_up, gdt) -> tuple[Any, ...]:
     _, dinv = jax.lax.scan(
         step, zero, (jnp.moveaxis(diag, 3, 0), lo, back(up), el, back(eu))
     )
+    # Stored (c, i, m, s, b, j): the physical order XLA gives the inverses inside
+    # the time-step loop, so passing them in is free instead of a full relayout copy.
+    dinv = jnp.transpose(dinv, (1, 4, 0, 2, 3, 5))
     return dinv, d, -gdt * lo, -gdt * up, *jax.tree.map(lambda a: -gdt * a, (el, eu))
 
 
+def _dense_blocks(blocks, e, k):
+    """``(c, s, l, N, N)`` per-Laguerre blocks [+ the z-local mirror ``e`` ``(s, k, k, N)``]
+    as dense ``(c, s, l // k, k N, k N)`` blocks (``k = 1``: no Laguerre coupling)."""
+    c, ns, nl, n, _ = blocks.shape
+    eye_k = jnp.eye(k, dtype=blocks.dtype)
+    x = blocks.reshape(c, ns, nl // k, k, n, n)
+    x = jnp.einsum("csbkij,kq->csbkiqj", x, eye_k)
+    if e is not None:
+        x = x + jnp.einsum("skqi,ij->skiqj", e, jnp.eye(n, dtype=x.dtype))[None, :, None]
+    return x.reshape(c, ns, nl // k, k * n, k * n)
+
+
+@jax.jit
+def _bcr_factor(diag, d, a_lo, a_up, e_lo, e_up, gdt) -> tuple[Any, ...]:
+    """Block cyclic reduction over Hermite for ``I - gdt S`` (the system ``_thomas_factor``
+    factors): log2(Nm) levels of parallel eliminations instead of Nm sequential ones.
+
+    Row ``m`` is ``L_m x_(m-1) + A_m x_m + U_m x_(m+1)`` with ``A_m = I - gdt diag_m`` and
+    ``L_m``, ``U_m`` = ``-gdt (a D + e)`` (``a_lo``, ``e_lo`` and ``a_up``, ``e_up`` at row
+    ``m``). Rows are padded to a power of two with identity rows. Each level eliminates the
+    odd rows; it keeps their inverses and its ``L``, ``U`` (level 0 in the structured form,
+    from ``d`` and the scalars, the coarser levels dense).
+    """
+    c, ns, nl, nm, n, _ = diag.shape
+    k = 1 if e_lo is None else nl
+    kn, b = k * n, nl // k
+    eye = jnp.eye(kn, dtype=diag.dtype)
+    size = 1 << max(1, int(np.ceil(np.log2(nm))))
+    pad = size - nm
+
+    def rows(f):  # (nm, ...) per row, padded with f's padding rule
+        return f
+
+    A = jnp.stack([eye - gdt * _dense_blocks(diag[:, :, :, m], None, k) for m in range(nm)])
+    A = jnp.concatenate([A, jnp.broadcast_to(eye, (pad, *A.shape[1:]))]) if pad else A
+
+    def coupling(a, e, m):  # -gdt (a D + e) at row m, dense
+        em = None if e is None else e[:, m]
+        return -gdt * _dense_blocks(a[:, :, :, m][..., None, None] * d[:, :, None], em, k)
+
+    zero_blk = jnp.zeros_like(A[0])
+    L = jnp.stack([coupling(a_lo, e_lo, m) for m in range(nm)] + [zero_blk] * pad)
+    U = jnp.stack([coupling(a_up, e_up, m) for m in range(nm)] + [zero_blk] * pad)
+    U = U.at[nm - 1].set(zero_blk)          # no row nm
+    L = L.at[0].set(zero_blk)               # no row -1
+
+    def mm(x, y):
+        return jnp.matmul(x, y, precision=_HI)
+
+    def shift_down(x):  # x[i] <- x[i - 1], zero at i = 0
+        return jnp.concatenate([jnp.zeros_like(x[:1]), x[:-1]])
+
+    levels = []
+    while A.shape[0] > 1:
+        inv = jnp.linalg.inv(A[1::2])                        # odd rows
+        Le, Ue, Lo, Uo = L[0::2], U[0::2], L[1::2], U[1::2]
+        alpha = mm(Le, shift_down(inv))                      # L_e A_(e-1)^-1
+        gamma = mm(Ue, inv)                                  # U_e A_(e+1)^-1
+        A_new = A[0::2] - mm(alpha, shift_down(Uo)) - mm(gamma, Lo)
+        L_new = -mm(alpha, shift_down(Lo))
+        U_new = -mm(gamma, Uo)
+        levels.append((inv, L, U) if levels else (inv,))      # level 0: structured L, U
+        A, L, U = A_new, L_new, U_new
+    final = jnp.linalg.inv(A[0])
+    structured = (d, -gdt * jnp.moveaxis(a_lo, 3, 0), -gdt * jnp.moveaxis(a_up, 3, 0),
+                  None if e_lo is None else -gdt * jnp.moveaxis(e_lo, 1, 0),
+                  None if e_up is None else -gdt * jnp.moveaxis(e_up, 1, 0))
+    return (tuple(levels), final, structured)
+
+
+def _bcr_solve(factors: tuple[Any, ...], x: jnp.ndarray) -> jnp.ndarray:
+    """``_bcr_factor``'s solve for every chain of ``x`` ``(c, s, l, m, N)``."""
+    levels, final, (d, lo, up, e_lo, e_up) = factors
+    c, ns, nl, nm, n = x.shape
+    kn = final.shape[-1]
+    b = nl * n // kn
+    size = levels[0][0].shape[0] * 2
+    r = jnp.moveaxis(x, 3, 0).reshape(nm, c, ns, b, kn)
+    if size > nm:
+        r = jnp.concatenate([r, jnp.zeros((size - nm, *r.shape[1:]), r.dtype)])
+
+    def mv(a, v):
+        return jnp.einsum("...ij,...j->...i", a, v, precision=_HI)
+
+    def pad_rows(a):  # per-row level-0 coefficients, padded with zero rows
+        return a if a.shape[0] == size else jnp.concatenate(
+            [a, jnp.zeros((size - a.shape[0], *a.shape[1:]), a.dtype)])
+
+    lo0, up0 = pad_rows(lo), pad_rows(up)
+    el0 = None if e_lo is None else pad_rows(e_lo)
+    eu0 = None if e_up is None else pad_rows(e_up)
+    up0 = up0.at[nm - 1].set(0)
+    lo0 = lo0.at[0].set(0)
+    if eu0 is not None:
+        eu0 = eu0.at[nm - 1].set(0)
+    if el0 is not None:
+        el0 = el0.at[0].set(0)
+
+    def structured(a, e, v, sel):  # (a D + e) v at level 0, rows ``sel``
+        w = v.reshape(*v.shape[:3], nl, n)
+        y = a[sel][..., None] * jnp.einsum("csij,rcslj->rcsli", d, w, precision=_HI)
+        if e is not None:
+            y = y + jnp.einsum("rskqn,rcsqn->rcskn", e[sel], w, precision=_HI)
+        return y.reshape(v.shape)
+
+    def shift_down(v):
+        return jnp.concatenate([jnp.zeros_like(v[:1]), v[:-1]])
+
+    def shift_up(v):
+        return jnp.concatenate([v[1:], jnp.zeros_like(v[:1])])
+
+    kept = []
+    for j, level in enumerate(levels):
+        inv = level[0]
+        y = mv(inv, r[1::2])
+        if j == 0:
+            even = slice(0, size, 2)
+            re = r[0::2] - structured(lo0, el0, shift_down(y), even) - structured(up0, eu0, y, even)
+        else:
+            _, L, U = level
+            re = r[0::2] - mv(L[0::2], shift_down(y)) - mv(U[0::2], y)
+        kept.append(y)
+        r = re
+    xs = mv(final, r[0])[None]
+    for j in reversed(range(len(levels))):
+        inv, y = levels[j][0], kept[j]
+        if j == 0:
+            odd = slice(1, size, 2)
+            rhs = structured(lo0, el0, xs, odd) + structured(up0, eu0, shift_up(xs), odd)
+        else:
+            _, L, U = levels[j]
+            rhs = mv(L[1::2], xs) + mv(U[1::2], shift_up(xs))
+        xo = y - mv(inv, rhs)
+        xs = jnp.stack([xs, xo], 1).reshape(2 * xs.shape[0], *xs.shape[1:])
+    out = xs[:nm].reshape(nm, c, ns, nl, n)
+    return jnp.moveaxis(out, 0, 3)
+
+
+@partial(jax.tree_util.register_dataclass, data_fields=["sinv", "lo", "up"],
+         meta_fields=["kinds", "gl"])
+@dataclass(frozen=True)
+class DenseChainFactor:
+    """Block Thomas factor of ``I - gdt S`` over Hermite pairs ``M = m // 2``.
+
+    For species whose implicit terms couple ``m`` to ``m +- 2`` (the magnetic
+    drifts), ``S`` is block-tridiagonal in ``M`` with ``K x K`` blocks,
+    ``K = 2 Nl N``, ordered ``(m parity, l, links * z)``. ``sinv`` holds the
+    dense Schur inverses ``(Mn, c, s, K, K)``. ``lo``/``up`` hold the
+    off-diagonal blocks of ``I - gdt S`` (row ``M`` from ``M - 1``/``M + 1``) as
+    four parity sub-blocks each, stored by their ``kinds`` (``_compact``): an
+    ``m +- 1`` sub-block is streaming (full in z within one ``l``) plus the
+    z-local mirror, an ``m +- 2`` sub-block the z-local drift, ``m +- 3`` zero.
+    """
+
+    # Stored with the Hermite-pair axis first, the order the solve scans in:
+    # moving it per solve copies the whole factor.
+    sinv: jnp.ndarray
+    lo: tuple
+    up: tuple
+    kinds: tuple  # ((4 lo kinds), (4 up kinds)) in "zero", "zlocal", "ldiag", "dense"
+    gl: int
+
+
+def _classify(x: np.ndarray, gl: int, tol: float) -> tuple[str, ...]:
+    """Storage kind of each parity sub-block ``(pr, pc)`` of the host blocks ``x`` ``(c, s, Mn, K, K)``."""
+    k = x.shape[-1]
+    h, n = k // 2, k // (2 * gl)
+    offz = ~np.eye(n, dtype=bool)[None, :, None, :]  # (1, n, 1, n): z != z'
+    offl = ~np.eye(gl, dtype=bool)[:, None, :, None]  # (gl, 1, gl, 1): l != l'
+    kinds = []
+    for pr in (0, 1):
+        for pc in (0, 1):
+            a = np.abs(x[..., pr * h:(pr + 1) * h, pc * h:(pc + 1) * h]).reshape(
+                *x.shape[:3], gl, n, gl, n).max((0, 1, 2))
+            if a.max() <= tol:
+                kinds.append("zero")
+            elif (a * offz).max() <= tol:
+                kinds.append("zlocal")
+            elif (a * (offz & offl)).max() <= tol:
+                kinds.append("ldiag")
+            else:
+                kinds.append("dense")
+    return tuple(kinds)
+
+
+@partial(jax.jit, static_argnames=("kinds", "gl"))
+def _compact(x, kinds, gl):
+    """The parity sub-blocks of ``x`` ``(c, s, Mn, K, K)`` in their ``kinds``' storage."""
+    c, s, mn, k, _ = x.shape
+    h, n = k // 2, k // (2 * gl)
+    eye_l = jnp.eye(gl, dtype=bool)[:, :, None]
+    out = []
+    for kind, (pr, pc) in zip(kinds, ((0, 0), (0, 1), (1, 0), (1, 1))):
+        sub = x[..., pr * h:(pr + 1) * h, pc * h:(pc + 1) * h]
+        sub = sub.reshape(c, s, mn, gl, n, gl, n)
+        zl = jnp.diagonal(sub, axis1=4, axis2=6)  # (c, s, Mn, gl, gl, n)
+        if kind == "zero":
+            out.append(())
+        elif kind == "zlocal":
+            out.append((zl,))
+        elif kind == "ldiag":
+            dd = jnp.moveaxis(jnp.diagonal(sub, axis1=3, axis2=5), -1, 3)  # (c, s, Mn, gl, n, n)
+            out.append((dd, jnp.where(eye_l, 0, zl)))
+        else:
+            out.append((sub.reshape(c, s, mn, h, h),))
+    return tuple(out)
+
+
+def _capply(kinds, data, v, gl):
+    """Off-diagonal block (``_compact`` storage, one Hermite pair row) times ``v`` ``(c, s, K)``."""
+    c, s, k = v.shape
+    n = k // (2 * gl)
+    v4 = v.reshape(c, s, 2, gl, n)
+    rows = []
+    for pr in (0, 1):
+        acc = jnp.zeros((c, s, gl, n), v.dtype)
+        for pc in (0, 1):
+            kind, d, vp = kinds[2 * pr + pc], data[2 * pr + pc], v4[:, :, pc]
+            if kind in ("zlocal", "ldiag"):
+                acc = acc + jnp.einsum("csabz,csbz->csaz", d[-1], vp, precision=_HI)
+            if kind == "ldiag":
+                acc = acc + jnp.einsum("csaij,csaj->csai", d[0], vp, precision=_HI)
+            if kind == "dense":
+                acc = acc + jnp.einsum(
+                    "csij,csj->csi", d[0], vp.reshape(c, s, -1), precision=_HI
+                ).reshape(c, s, gl, n)
+        rows.append(acc)
+    return jnp.stack(rows, 2).reshape(c, s, k)
+
+
+@jax.jit
+def _dense_factor(a, lo, up, gdt):
+    """Schur inverses ``(c, s, Mn, K, K)`` and the off-diagonal blocks of ``I - gdt S``
+    from the probed blocks ``a``, ``lo``, ``up`` of ``S`` ``(c, s, Mn, K, K)``."""
+    eye = jnp.eye(a.shape[-1], dtype=a.dtype)
+    lo, up = -gdt * lo, -gdt * up
+    up_prev = jnp.concatenate([jnp.zeros_like(up[:, :, :1]), up[:, :, :-1]], 2)
+
+    def step(prev, row):  # prev: the Schur inverse of row M - 1 (zero at M = 0)
+        am, lm, um = row
+        blk = eye - gdt * am - jnp.matmul(
+            jnp.matmul(lm, prev, precision=_HI), um, precision=_HI)
+        inv = jnp.linalg.inv(blk)
+        return inv, inv
+
+    rows = tuple(jnp.moveaxis(x, 2, 0) for x in (a, lo, up_prev))
+    _, sinv = jax.lax.scan(step, jnp.zeros_like(rows[0][0]), rows)
+    return jnp.moveaxis(sinv, 0, 2), lo, up
+
+
+def _dense_kinds(blocks, gl: int) -> tuple:
+    """``_classify`` of the host off-diagonal blocks ``(a, lo, up)``: once per build."""
+    _a, lo_h, up_h = blocks
+    tol = 1e-6 * max(float(np.abs(lo_h).max()), float(np.abs(up_h).max()), 1e-300)
+    return (_classify(lo_h, gl, tol), _classify(up_h, gl, tol))
+
+
+def _dense_factor_chunked(blocks, gl, kinds, gdt, chunk_bytes: float = 2e9) -> DenseChainFactor:
+    """``DenseChainFactor`` over chain slices of the host blocks, into preallocated
+    outputs: the dense off-diagonal blocks live only per slice."""
+    a_h = blocks[0]
+    c = a_h.shape[0]
+    parts = np.array_split(
+        np.arange(c), int(min(c, max(1, -(-sum(b.nbytes for b in blocks) // chunk_bytes)))))
+    full = None
+    for ix in parts:
+        a, b = int(ix[0]), int(ix[-1]) + 1
+        sinv, lo, up = _dense_factor(*[jnp.asarray(x[a:b]) for x in blocks], gdt)
+        fac = (sinv, _compact(lo, kinds[0], gl), _compact(up, kinds[1], gl))
+        del lo, up
+        fac = jax.tree.map(lambda x: jnp.moveaxis(x, 2, 0), fac)  # (Mn, c, ...)
+        if len(parts) == 1:
+            return DenseChainFactor(*fac, kinds, gl)
+        if full is None:
+            full = jax.tree.map(
+                lambda x: jnp.zeros((x.shape[0], c, *x.shape[2:]), x.dtype), fac)
+        full = jax.tree.map(lambda f, x, a=a: _put(f, x, a, 1), full, fac)
+    return DenseChainFactor(*full, kinds, gl)
+
+
+def _dense_solve(fac: DenseChainFactor, x: jnp.ndarray) -> jnp.ndarray:
+    """``DenseChainFactor`` solve for every chain of ``x`` ``(c, s, l, m, N)``."""
+    c, ns, nl, nm, n = x.shape
+    mn = fac.sinv.shape[0]
+    xp = jnp.pad(x, ((0, 0),) * 3 + ((0, 2 * mn - nm), (0, 0)))
+    xp = jnp.moveaxis(xp.reshape(c, ns, nl, mn, 2, n), 2, 4).reshape(c, ns, mn, -1)
+    unroll = min(mn, int(os.environ.get("GKX_THOMAS_UNROLL", "1")))
+    k_lo, k_up = fac.kinds
+
+    def fwd(w, row):
+        xm, sm, lm = row
+        w = _mv(sm, xm - _capply(k_lo, lm, w, fac.gl))
+        return w, w
+
+    def bwd(y, row):
+        wm, sm, um = row
+        y = wm - _mv(sm, _capply(k_up, um, y, fac.gl))
+        return y, y
+
+    zero = jnp.zeros_like(xp[:, :, 0])
+    xs = jnp.moveaxis(xp, 2, 0)  # the right-hand side is small: move it, not the factor
+    _, w = jax.lax.scan(fwd, zero, (xs, fac.sinv, fac.lo), unroll=unroll)
+    _, y = jax.lax.scan(bwd, zero, (w, fac.sinv, fac.up), reverse=True, unroll=unroll)
+    y = jnp.moveaxis(y, 0, 2).reshape(c, ns, mn, 2, nl, n)
+    return jnp.moveaxis(y, 4, 2).reshape(c, ns, nl, 2 * mn, n)[:, :, :, :nm]
+
+
 def _thomas_solve(factors: tuple[Any, ...], x: jnp.ndarray) -> jnp.ndarray:
+    """Block Thomas solve over Hermite for each chain of ``x`` ``(c, s, l, m, N)``.
+
+    A factor whose chain axis has size 1 (a class of chains with one operator,
+    ``_share_chain_classes``) is applied to every chain of ``x`` at once: one
+    matrix times all the chains' vectors per block, instead of one matrix-vector
+    product per chain.
+    """
+    if isinstance(factors, DenseChainFactor):
+        return _dense_solve(factors, x)
+    if len(factors) == 3:  # a block cyclic reduction factor (_bcr_factor)
+        return _bcr_solve(factors, x)
     dinv, d, lo, up, e_lo, e_up = factors
+    dinv = jnp.transpose(dinv, (2, 0, 3, 4, 1, 5))  # stored (c, i, m, s, b, j)
     c, ns, nl, nm, n = x.shape
     shape = (c, ns, dinv.shape[3], -1)
+    shared = dinv.shape[1] == 1 and c > 1
+    if shared:
+        dinv, d, lo, up = dinv[:, 0], d[0], lo[:, 0], up[:, 0]
 
     def off(a, e, v):  # (a D + e) v, D shared over Laguerre
-        y = a[..., None] * jnp.einsum("csij,cslj->csli", d, v, precision=_HI)
+        if shared:
+            y = a[None, ..., None] * jnp.einsum("sij,cslj->csli", d, v, precision=_HI)
+        else:
+            y = a[..., None] * jnp.einsum("csij,cslj->csli", d, v, precision=_HI)
         if e is not None:
             y = y + jnp.einsum("skqn,csqn->cskn", e, v, precision=_HI)
         return y
 
+    def mv(dm, v):
+        if shared:
+            return jnp.einsum("sbij,csbj->csbi", dm, v, precision=_HI)
+        return _mv(dm, v)
+
     def fwd(w, row):
         xm, dm, a, e = row
-        w = _mv(dm, (xm - off(a, e, w)).reshape(shape)).reshape(xm.shape)
+        w = mv(dm, (xm - off(a, e, w)).reshape(shape)).reshape(xm.shape)
         return w, w
 
     def bwd(o, row):
         wm, dm, a, e = row
-        o = wm - _mv(dm, off(a, e, o).reshape(shape)).reshape(wm.shape)
+        o = wm - mv(dm, off(a, e, o).reshape(shape)).reshape(wm.shape)
         return o, o
 
     zero = jnp.zeros((c, ns, nl, n), x.dtype)
-    _, w = jax.lax.scan(fwd, zero, (jnp.moveaxis(x, 3, 0), dinv, lo, e_lo))
-    _, out = jax.lax.scan(bwd, zero, (w, dinv, up, e_up), reverse=True)
+    # Unrolling fuses several Hermite steps per kernel: the sweep is a chain of
+    # small dependent steps, bound by their latency rather than by memory.
+    unroll = int(os.environ.get("GKX_THOMAS_UNROLL", "1"))
+    _, w = jax.lax.scan(fwd, zero, (jnp.moveaxis(x, 3, 0), dinv, lo, e_lo), unroll=unroll)
+    _, out = jax.lax.scan(bwd, zero, (w, dinv, up, e_up), reverse=True, unroll=unroll)
     return jnp.moveaxis(out, 0, 3)
 
 
@@ -1172,7 +1509,7 @@ def _unit(n: int, j: jnp.ndarray, dtype) -> jnp.ndarray:
     return jnp.where(jnp.arange(n) == j, 1.0, 0.0).astype(dtype)
 
 
-def _probe_columns(idx, nz: int, make: Callable, probe: Callable, take: Callable):
+def _probe_columns(idx, nz: int, make: Callable, probe: Callable, take: Callable, sizes=None):
     """Columns ``j < N_g`` of a probed operator for every chain group at once.
 
     Groups hold disjoint modes and their chains do not couple, so one probe
@@ -1183,7 +1520,7 @@ def _probe_columns(idx, nz: int, make: Callable, probe: Callable, take: Callable
     ``take(k, x, out)`` gathers its response. Indices ``j >= n`` make zero
     impulses.
     """
-    ns = [k.shape[1] * nz for k, _ in idx]
+    ns = sizes or [k.shape[1] * nz for k, _ in idx]
 
     def make_all(j):
         v = None
@@ -1294,20 +1631,76 @@ def _probe_stiff_blocks(idx, probe_s, probe_u, zero, zero_f, act, rows_m, spec, 
     ]
 
 
+def _probe_dense_blocks(idx, probe_s, zero, sp, gl, gm):
+    """Per chain group: the dense blocks ``(a, lo, up)`` of ``S`` for species ``sp``
+    over Hermite pairs (``DenseChainFactor``), each ``(c, len(sp), Mn, K, K)``.
+
+    ``S`` couples ``M`` to ``M +- 1`` only, so sources three pairs apart never share
+    an output row: three probe families (``M mod 3``), ``K`` probes each.
+    """
+    ns, nl, nm, *_r, nz = zero.shape
+    dtype, mn = zero.dtype, -(-gm // 2)
+    sizes = [2 * gl * k.shape[1] * nz for k, _ in idx]
+    host = [
+        tuple(np.zeros((k.shape[0], len(sp), mn, kk, kk), dtype) for _ in range(3))
+        for (k, _), kk in zip(idx, sizes)
+    ]
+    sl = slice(sp[0], sp[-1] + 1)
+    for res in range(3):
+        src = np.arange(res, mn, 3)
+
+        def make(k, x, n, j, v, src=src):
+            one = _unit(n, j, dtype).reshape(2, gl, -1)
+            e = jnp.zeros((k.shape[0], ns, nl, nm, n // (2 * gl)), dtype)
+            for par in (0, 1):
+                ms = 2 * src + par
+                ms = ms[ms < gm]
+                if ms.size:
+                    e = e.at[:, sl, :gl, ms, :].set(one[par][None, None, :, None, :])
+            return _scatter(k, x, e, zero if v is None else v)
+
+        def take(k, x, out, src=src):
+            got = _gather(k, x, out)[:, sl, :gl, :gm]
+            c, s, _, _, n = got.shape
+            got = jnp.pad(got, ((0, 0),) * 3 + ((0, 2 * mn - gm), (0, 0)))
+            got = jnp.moveaxis(got.reshape(c, s, gl, mn, 2, n), 2, 4).reshape(c, s, mn, -1)
+            got = jnp.pad(got, ((0, 0), (0, 0), (1, 1), (0, 0)))
+            return tuple(got[:, :, src + 1 + d] for d in (-1, 0, 1))
+
+        for g, (up_c, a_c, lo_c) in enumerate(
+            _probe_columns(idx, nz, make, probe_s, take, sizes)
+        ):
+            a, lo, up = host[g]
+            a[:, :, src] = np.moveaxis(a_c, 0, -1)
+            below = src + 1 < mn  # row M + 1 takes source M through its lower block
+            lo[:, :, src[below] + 1] = np.moveaxis(lo_c, 0, -1)[:, :, below]
+            above = src >= 1  # row M - 1 takes source M through its upper block
+            up[:, :, src[above] - 1] = np.moveaxis(up_c, 0, -1)[:, :, above]
+    return host
+
+
 def _factor_chain_group(
-    k, x, blocks, u_cols, zero, w_all, act, rows_m, cols_m, gdt, spec, dims, e_mirror
+    k, x, blocks, u_cols, zero, w_all, act, rows_m, cols_m, gdt, spec, dims, e_mirror,
+    dense=None,
 ) -> tuple[_ChainGroup, Any]:
-    """Assemble, factor and couple the probed blocks of one chain group."""
+    """Assemble, factor and couple the probed blocks of one chain group.
+
+    ``dense`` maps species-group indices to their ``_probe_dense_blocks`` blocks.
+    """
     c, n = k.shape[0], k.shape[1] * zero.shape[-1]
     raw, us, ws = [], [], []
     for gi, (sp, (gl, gm)) in enumerate(zip(spec, dims)):
-        e: list[Any] = [None, None]
-        if e_mirror is not None and sp[0] in e_mirror[0]:
+        e: Any = [None, None]
+        if dense and gi in dense:
+            raw.append((dense[gi], ("dense", gl, _dense_kinds(dense[gi], gl))))
+        elif e_mirror is not None and sp[0] in e_mirror[0]:
             e = [
                 jnp.tile(a[np.array(sp)][:, :gm, :gl, :gl], k.shape[1])
                 for a in e_mirror[1:]
             ]
-        raw.append((blocks[gi], e))
+            raw.append((blocks[gi], e))
+        else:
+            raw.append((blocks[gi], e))
         u = jnp.moveaxis(jnp.stack([u[gi] for u in u_cols], -1), 0, -1)
         us.append(u.reshape(c, len(sp), gl, len(rows_m), n, -1))  # last axis (f, N)
         wq = w_all[np.array(sp)][:, :gl][:, :, list(cols_m)][:, :, :, act]
@@ -1337,7 +1730,7 @@ def _factor_chunked(sel, e, gdt, chunk_bytes: float = 4e8):
     parts = np.array_split(
         np.arange(c), int(min(c, max(1, -(-sum(b.nbytes for b in sel) // chunk_bytes))))
     )
-    axes, full = (1, 0, 1, 1), cast(Any, None)  # chain axis of dinv, D, lo, up
+    axes, full = (0, 0, 1, 1), cast(Any, None)  # chain axis of dinv, D, lo, up
     for ix in parts:
         a, b = int(ix[0]), int(ix[-1]) + 1
         fac = _thomas_factor(*[jnp.asarray(x[a:b]) for x in sel], *e, gdt)
@@ -1353,7 +1746,17 @@ def _factor_chunked(sel, e, gdt, chunk_bytes: float = 4e8):
 
 
 def _refactor_group(g: _ChainGroup, raw, gdt, rows_m, cols_m, dims) -> _ChainGroup:
-    factors = tuple(_factor_chunked(blocks, e, gdt) for blocks, e in raw)
+    solver = os.environ.get("GKX_CHAIN_SOLVER", "thomas")
+    # "hybrid": cyclic reduction only for chains of more than one link, whose Thomas
+    # sweep is latency-bound; single-link groups are bandwidth-bound and BCR's dense
+    # coarse levels would multiply their memory.
+    bcr = solver == "bcr" or (solver == "hybrid" and len(g.ky[0]) > 1)
+    factors = tuple(
+        _dense_factor_chunked(blocks, e[1], e[2], gdt) if isinstance(e, tuple)
+        else _bcr_factor(*[jnp.asarray(x) for x in blocks], *e, gdt) if bcr
+        else _factor_chunked(blocks, e, gdt)
+        for blocks, e in raw
+    )
     cap, dr, dc = _capacitance(factors, g.u, g.w, gdt, rows_m, cols_m, dims)
     return dataclasses.replace(g, factors=factors, cap=cap, dr=dr, dc=dc)
 
@@ -1493,6 +1896,58 @@ def _capacitance(factors, u, wq, gdt, rows_m, cols_m, dims):
     return cap, dr.astype(dtype), dc.astype(dtype)
 
 
+def _share_chain_classes(idx, probed, nz: int, rate_tol: float):
+    """Chains of one length that differ only by a small z-diagonal share one factor.
+
+    Within each chain-length group, chains whose probed stiff blocks agree off the
+    z-diagonal (``D``, the off-z-diagonal entries of the diagonal blocks and the
+    ladder scalars, to 1e-6 of their largest entry) and whose z-diagonals agree
+    within ``rate_tol`` (a rate, well below 1 / dt) form a class. Each class becomes
+    its own group, factored once from its first chain; the other chains' z-diagonal
+    difference ``delta`` is returned, to be taken out of the implicit operator and
+    treated explicitly (hyperdiffusion is the chain-dependent part, at rates of
+    order 1e-2 against 1e2-1e3 for streaming and end damping).
+
+    Returns the new ``idx`` and ``probed`` and, per new group, ``(ky, kx, deltas)``
+    with ``deltas`` per species group ``(chains, s, gl, gm, N)``.
+    """
+    new_idx, new_probed, remainders = [], [], []
+    for (k, x), (s_parts, u_cols) in zip(idx, probed):
+        c, n = k.shape[0], k.shape[1] * nz
+        ii = np.arange(n)
+        keys, zds = [], []
+        for diag, d, a_lo, a_up in s_parts:
+            off = diag.copy()
+            off[..., ii, ii] = 0
+            keys += [off.reshape(c, -1), d.reshape(c, -1), a_lo.reshape(c, -1),
+                     a_up.reshape(c, -1)]
+            zds.append(diag[..., ii, ii].reshape(c, -1))
+        key, zd = np.concatenate(keys, 1), np.concatenate(zds, 1)
+        tol_key = 1e-6 * max(float(np.abs(key).max()), 1e-300)
+        reps: list[int] = []
+        label = np.empty(c, int)
+        for i in range(c):
+            for r_i, r in enumerate(reps):
+                if (np.abs(key[i] - key[r]).max() <= tol_key
+                        and np.abs(zd[i] - zd[r]).max() <= rate_tol):
+                    label[i] = r_i
+                    break
+            else:
+                label[i] = len(reps)
+                reps.append(i)
+        for r_i, r in enumerate(reps):
+            members = np.flatnonzero(label == r_i)
+            new_idx.append((k[members], x[members]))
+            parts = [tuple(a[r:r + 1] for a in part) for part in s_parts]
+            cols = [tuple(a[:, members] for a in u_f) for u_f in u_cols]
+            new_probed.append((parts, cols))
+            deltas = tuple(
+                np.ascontiguousarray(diag[members][..., ii, ii] - diag[r][None][..., ii, ii])
+                for diag, *_ in s_parts)
+            remainders.append((k[members], x[members], deltas))
+    return new_idx, new_probed, remainders
+
+
 def build_chain_implicit_linear(
     split_rhs: Callable[[jnp.ndarray, jnp.ndarray], jnp.ndarray],
     fields: Callable[[jnp.ndarray], jnp.ndarray],
@@ -1540,10 +1995,14 @@ def build_chain_implicit_linear(
         keyed += (getattr(coll, "key")(zero, zero_f),)
     bits = np.asarray(modes, bool).tobytes()
     counts = None if moments is None else tuple(map(tuple, moments))
+    share = os.environ.get("GKX_SHARE_CHAIN_FACTORS", "0") == "1"
+    drift = os.environ.get("GKX_IMPLICIT_DRIFT", "0") == "1"
+    if share and drift:
+        raise ValueError("GKX_SHARE_CHAIN_FACTORS and GKX_IMPLICIT_DRIFT do not combine")
     reuse = (
         None
         if None in keyed
-        else (*keyed, shape, dt, scheme, dtype, check_tol, bits, counts)
+        else (*keyed, shape, dt, scheme, dtype, check_tol, bits, counts, share, drift)
     )
     if reuse in _FACTORS:
         return _FACTORS[reuse]
@@ -1642,6 +2101,23 @@ def build_chain_implicit_linear(
     probed = _probe_stiff_blocks(
         idx, probe_s, probe_u, zero, zero_f, act, rows_m, spec, dims
     )
+    dense_parts: list = [None] * len(idx)
+    if drift and e_mirror is not None:
+        # The fast species (those with the implicit mirror) carry the implicit
+        # drifts too: their blocks are probed whole, with no assumed structure.
+        probe_full = cached_jit(jax.vmap(lambda v: split(v, zero_f)))
+        dense_parts = [{} for _ in idx]
+        for gi, (sp, (gl, gm)) in enumerate(zip(spec, dims)):
+            if sp[0] in e_mirror[0]:
+                for g, blocks in enumerate(
+                    _probe_dense_blocks(idx, probe_full, zero, sp, gl, gm)
+                ):
+                    dense_parts[g][gi] = blocks
+    remainders: list = []
+    if share:
+        # Chains with one operator up to a small z-diagonal share one factor; the
+        # difference goes to the explicit side (well below 1 / dt).
+        idx, probed, remainders = _share_chain_classes(idx, probed, nz, 0.1 / float(dt))
     built = [
         _factor_chain_group(
             k,
@@ -1657,24 +2133,46 @@ def build_chain_implicit_linear(
             spec,
             dims,
             e_mirror,
+            dense_parts[g],
         )
-        for (k, x), (s_parts, u_cols) in zip(idx, probed)
+        for g, ((k, x), (s_parts, u_cols)) in enumerate(zip(idx, probed))
     ]
     groups = [g for g, _raw in built]
     mask = np.zeros(shape[3:5], bool)
     for k, x in idx:
         mask[k, x] = True
     on = jnp.asarray(mask, dtype)[None, None, None, :, :, None]
+    linear = lin
+    if remainders:
+        moved = [
+            (ky, kx, tuple(jnp.asarray(dl, dtype) for dl in deltas))
+            for ky, kx, deltas in remainders
+            if any(np.abs(dl).max() > 0 for dl in deltas)
+        ]
+        ixs = [_ix(sp, gl, gm) for sp, (gl, gm) in zip(spec, dims)]
+
+        def linear(v):  # L minus the z-diagonal parts moved to the explicit side
+            out = lin(v)
+            for ky, kx, deltas in moved:
+                xg = _gather(ky, kx, v)
+                corr = jnp.zeros_like(xg)
+                for dl, ix in zip(deltas, ixs):
+                    corr = corr.at[ix].set(dl * xg[ix])
+                corr = jnp.moveaxis(corr.reshape(*corr.shape[:4], ky.shape[1], nz), 0, 3)
+                out = out.at[:, :, :, ky, kx, :].add(-corr)
+            return out
+
     op = ChainImplicitLinear(
-        tuple(groups), tuple(shape), float(dt), scheme, rows_m, cols_m, lin, spec, dims
+        tuple(groups), tuple(shape), float(dt), scheme, rows_m, cols_m, linear, spec, dims
     )
     # One solve's residual certifies every structural assumption at once
     # (Hermite tridiagonality, z-local fields, the chain partition).
     r = on * jnp.asarray(rng.normal(size=shape) + 1j * rng.normal(size=shape), dtype)
 
     def residual(op):  # only the solved rows: ky < 0 rows are rebuilt
-        y = op.solve(r)
-        return float(jnp.linalg.norm(on * (y - gdt * lin(y) - r)) / jnp.linalg.norm(r))
+        # Compiled: run eagerly, the factor's layout changes would be real copies.
+        y = jax.jit(lambda o, x: o.solve(x))(op, r)
+        return float(jnp.linalg.norm(on * (y - gdt * op.linear(y) - r)) / jnp.linalg.norm(r))
 
     err = residual(op)
     # Refine (one more linear apply and solve per stage) only where needed:
