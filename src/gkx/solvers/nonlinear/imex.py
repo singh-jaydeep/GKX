@@ -2170,9 +2170,13 @@ def build_chain_implicit_linear(
     r = on * jnp.asarray(rng.normal(size=shape) + 1j * rng.normal(size=shape), dtype)
 
     def residual(op):  # only the solved rows: ky < 0 rows are rebuilt
-        # Compiled: run eagerly, the factor's layout changes would be real copies.
-        y = jax.jit(lambda o, x: o.solve(x))(op, r)
-        return float(jnp.linalg.norm(on * (y - gdt * op.linear(y) - r)) / jnp.linalg.norm(r))
+        # Compiled whole: run eagerly, the factor's layout changes would be real copies
+        # and the linear apply of dense drift blocks materialises tens of GB.
+        def relative(o, x):
+            y = o.solve(x)
+            return jnp.linalg.norm(on * (y - gdt * o.linear(y) - x)) / jnp.linalg.norm(x)
+
+        return float(jax.jit(relative)(op, r))
 
     err = residual(op)
     # Refine (one more linear apply and solve per stage) only where needed:
