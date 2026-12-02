@@ -18,6 +18,7 @@ from jax.experimental.multihost_utils import process_allgather
 from gkx.compilation_cache import enable_persistent_compilation_cache
 from gkx.core_grid import SpectralGrid, build_spectral_grid
 from gkx.diagnostics.modes import select_ky_index
+from gkx.diagnostics_contract import SimulationDiagnostics
 from gkx.diagnostics.saturation import SaturationStopConfig, make_saturation_check
 from gkx.geometry import apply_geometry_grid_defaults
 from gkx.operators.linear.linked import project_to_linked_cover
@@ -31,6 +32,7 @@ from gkx.solvers.time_explicit import (
     FIXED_DT_CFL_WARN_RATIO,
     _laguerre_velocity_max,
 )
+from gkx.case_paths import warn_below_minimum_resolution
 from gkx.config import (
     LAWSON_CAP_OVER_BOUND,
     LAWSON_DRIFT_SHARE,
@@ -43,6 +45,9 @@ from gkx.solvers.nonlinear.diagnostics import (
     integrate_nonlinear_explicit_diagnostics_state,
     prepare_nonlinear_explicit_diagnostics,
 )
+from gkx.solvers.nonlinear.transport_window import (
+    integrate_nonlinear_sheared_transport,
+)
 from gkx.solvers.time_runners import integrate_nonlinear_from_config
 from gkx.workflows.runtime.chunks import (
     ProgressReporter,
@@ -50,6 +55,7 @@ from gkx.workflows.runtime.chunks import (
 )
 from gkx.workflows.runtime.diagnostic_arrays import (
     validate_finite_runtime_diagnostics,
+    validate_runtime_growth,
 )
 from gkx.workflows.runtime.parallel_nonlinear import (
     NonlinearParallelPlan,
@@ -67,6 +73,7 @@ from gkx.workflows.runtime.results import (
     checked_solve_summary,
     solve_stats_request,
 )
+from gkx.artifacts.io import load_netcdf_restart_dt
 from gkx.workflows.runtime.startup import (
     _build_initial_condition,
     _resolve_runtime_hl_dims,
@@ -76,6 +83,7 @@ from gkx.workflows.runtime.startup import (
     end_damping_status,
     build_runtime_term_config,
 )
+from gkx.operators.nonlinear.rhs import zonal_flow_modes
 
 
 def build_runtime_nonlinear_diagnostics_kwargs(
@@ -267,6 +275,9 @@ class _RunContext:
     steps: int
     adaptive_chunked: bool
     progress: tuple[float, float] | None = None
+    # The controller's next step read from a restart file; None without one.
+    dt_restart: float | None = None
+    gamma_max: float | None = None  # analytic CFL frequency of a fixed-step run
 
 
 @dataclass(frozen=True)
@@ -314,6 +325,8 @@ def _prepare_context(
     grid = build_spectral_grid(apply_geometry_grid_defaults(geom, cfg.grid))
     status("building runtime nonlinear parameters")
     params = build_runtime_linear_params(cfg, Nm=Nm, geom=geom)
+    if (zonal := zonal_flow_modes(cfg.physics.zonal_flow, grid)) is not None:
+        params = replace(params, zonal_flow=zonal)
     if getattr(params, "mu_vperp_max", None) is not None:
         raise NotImplementedError("[run] mu_vperp_max is linear only")
     terms = build_runtime_term_config(cfg)
@@ -353,6 +366,11 @@ def _prepare_context(
         dt=dt_val,
         steps=int(_infer_runtime_nonlinear_steps(cfg, dt=dt_val, steps=steps)),
         adaptive_chunked=steps is None and not bool(cfg.time.fixed_dt),
+        dt_restart=(
+            None
+            if cfg.init.init_file is None
+            else load_netcdf_restart_dt(cfg.init.init_file)
+        ),
     )
     if cfg.time.method == "auto":
         pi = replace(cfg, time=replace(cfg.time, method="rk4-pi"))
@@ -365,7 +383,8 @@ def _prepare_context(
             status=status,
         )
     # Report an unsafe fixed step before integration.
-    _report_nonlinear_cfl_margin(cfg, ctx, Nl=Nl, Nm=Nm, status=status)
+    gamma_max = _report_nonlinear_cfl_margin(cfg, ctx, Nl=Nl, Nm=Nm, status=status)
+    ctx = replace(ctx, gamma_max=gamma_max if cfg.time.fixed_dt else None)
     return ctx, cfg
 
 
@@ -481,24 +500,37 @@ def _saturation_stop_condition(
     # The chunked route records one diagnostic sample per step.
     if not ctx.adaptive_chunked and int(ctx.steps) < _MIN_SATURATION_STEPS:
         return None
-    t_max, t_min = float(cfg.time.t_max), cfg.time.saturation_t_min
+    t_max = float(cfg.time.t_max) if ctx.progress is None else ctx.progress[1]
+    t_min = cfg.time.saturation_t_min
     if t_min is not None and t_min > t_max:
         warnings.warn(
             f"[time] saturation_t_min={t_min:g} exceeds t_max={t_max:g}; "
             "the saturated verdict is only possible within the last 5% of t_max",
             stacklevel=2,
         )
-    return _saturation_check(cfg)
+    return _saturation_check(cfg, ctx.progress)
 
 
-def _saturation_check(cfg: RuntimeConfig) -> Callable[[Any, Any, bool], dict[str, Any]]:
+def _saturation_check(
+    cfg: RuntimeConfig, progress: tuple[float, float] | None = None
+) -> Callable[[Any, Any, bool], dict[str, Any]]:
+    """Saturation check on the run's absolute time axis.
+
+    A resumed segment passes ``progress = (t_start, t_end)``: its samples are
+    shifted by ``t_start`` and the floor and shortest window follow ``t_end``,
+    as in an uninterrupted run. Only the segment's own samples are assessed.
+    """
+
     sat = SaturationStopConfig(
         rel_sem=float(cfg.time.saturation_rel_sem),
         drift_rel=float(cfg.time.saturation_drift_rel),
     )
     if cfg.time.saturation_t_min is not None:
         sat = replace(sat, t_min=float(cfg.time.saturation_t_min))
-    return make_saturation_check(sat, float(cfg.time.t_max))
+    if progress is None:
+        return make_saturation_check(sat, float(cfg.time.t_max))
+    check = make_saturation_check(sat, progress[1])
+    return lambda t, q, final: check(np.asarray(t) + progress[0], q, final)
 
 
 def _resolve_auto_stepper(
@@ -534,9 +566,15 @@ def _resolve_auto_stepper(
 def _nonlinear_cfl_margin(
     cfg: RuntimeConfig, ctx: _RunContext, *, Nl: int, Nm: int
 ) -> tuple[float, float, np.ndarray] | None:
-    """Estimate the adaptive no-diamagnetic-drive CFL bound when available."""
+    """Estimate the adaptive no-diamagnetic-drive CFL bound when available.
+
+    A fixed explicit step also carries the end absorber, measured as the
+    adaptive controller does (``_build_nonlinear_cfl_bounds``).
+    """
 
     from gkx.geometry import ensure_flux_tube_geometry_data
+    from gkx.operators.linear.cache_builder import build_linear_cache
+    from gkx.operators.nonlinear.policies import measured_streaming_frequency
     from gkx.solvers.time_explicit import _linear_frequency_bound
 
     try:
@@ -547,6 +585,16 @@ def _nonlinear_cfl_margin(
             ),
             dtype=float,
         )
+        explicit = not str(cfg.time.method).startswith("imex")
+        if cfg.time.fixed_dt and explicit and float(ctx.terms.end_damping) != 0.0:
+            cache = build_linear_cache(ctx.grid, geom, ctx.params, Nl=Nl, Nm=Nm)
+            omega[2] = max(
+                omega[2],
+                measured_streaming_frequency(
+                    ctx.params, cache, nl=Nl, nm=Nm,
+                    absorber_vs=float(omega[2]), absorber_only=True,
+                ),
+            )  # fmt: skip
     except Exception:
         return None
     if str(cfg.time.method) in LAWSON_METHODS:  # the drift is advanced exactly
@@ -566,15 +614,15 @@ def _report_nonlinear_cfl_margin(
     Nl: int,
     Nm: int,
     status: Callable[[str], None],
-) -> None:
+) -> float | None:
     """Report the CFL margin because fixed steps bypass adaptive enforcement.
 
-    Keep unsafe deck choices visible in logs and artifact metadata.
+    Keep unsafe deck choices visible in logs; return the analytic CFL frequency.
     """
 
     margin = _nonlinear_cfl_margin(cfg, ctx, Nl=Nl, Nm=Nm)
     if margin is None:
-        return
+        return None
     bound, ratio, omega = margin
     total = float(np.sum(omega))
     status(
@@ -582,17 +630,18 @@ def _report_nonlinear_cfl_margin(
         f"(streaming {100.0 * float(omega[2]) / total:.0f}% of the bound)"
     )
     if not bool(cfg.time.fixed_dt) or ratio <= FIXED_DT_CFL_WARN_RATIO:
-        return
+        return total
     warnings.warn(
         f"fixed dt={ctx.dt:.4g} is {ratio:.2f}x the explicit CFL bound "
         f"{bound:.4g} for this case (max linear frequency {total:.4g}, of which "
         f"parallel streaming is {float(omega[2]):.4g}). fixed_dt = true means "
-        "nothing reduces the step, so the trajectory is expected to overflow "
-        f"and the run to fail on non-finite diagnostics. Reduce dt below "
+        "nothing reduces the step; the run raises when the free energy grows "
+        "faster than a stable step allows or turns non-finite. Reduce dt below "
         f"{bound:.3g}, or lower Nm: the streaming bound scales as sqrt(Nm)",
         RuntimeWarning,
         stacklevel=2,
     )
+    return total
 
 
 def _run_chunked_diagnostics(
@@ -605,6 +654,7 @@ def _run_chunked_diagnostics(
     stop_condition: Callable[[Any, Any, bool], dict[str, Any]] | None,
     rhs_factory: Callable[..., Any] | None = None,
     compile_cache: dict[Any, Any] | None = None,
+    controller: dict[str, Any] | None = None,
 ) -> tuple[Any, Any, Any, Any, dict[str, Any] | None]:
     """Run adaptive chunks or fixed-step saturation checks within the hard cap."""
 
@@ -616,9 +666,10 @@ def _run_chunked_diagnostics(
     compile_cache = {} if compile_cache is None else compile_cache
     # Chain IMEX retunes its fixed factor between chunks.
     imex = ctx.adaptive_chunked and (method or cfg.time.method) in IMEX_CHAIN_METHODS
-    control: dict[str, Any] = {
+    control = {} if controller is None else controller
+    control |= {
         "dt": min(ctx.dt, float(cfg.time.dt_max or ctx.dt)),
-        "next_dt": jnp.asarray(0.0, dtype=jnp.real(ctx.G0).dtype),
+        "next_dt": jnp.asarray(ctx.dt_restart or 0.0, dtype=jnp.real(ctx.G0).dtype),
         "cfl_scale": 1.0,
     }
     continue_pi = not cfg.time.fixed_dt and (method or cfg.time.method).endswith(
@@ -698,6 +749,7 @@ def _run_chunked_diagnostics(
             ok = bool(jnp.isfinite(G_next).all())
             if not imex:
                 ok = ok and not _chunk_runaway(np.asarray(diag_chunk.Wg_t))
+                validate_runtime_growth(diag_chunk, ctx.gamma_max)
                 if ok or cfg.time.fixed_dt:
                     break
                 if control["cfl_scale"] <= CFL_RETRY_FLOOR:
@@ -765,7 +817,9 @@ def _run_chunked_diagnostics(
         progress=progress,
         # Progress lines report the detector's verdict even when the run is
         # not set to stop at saturation.
-        monitor=_saturation_check(cfg) if progress and stop_condition is None else None,
+        monitor=_saturation_check(cfg, ctx.progress)
+        if progress and stop_condition is None
+        else None,
         # Opt-in disk spill for runs whose strided diagnostics still outgrow host
         # RAM. Off by default because it trades wall time for peak memory; set
         # GKX_CHUNK_SPILL_DIR to a path to turn it on.
@@ -797,9 +851,10 @@ def _run_diagnostics(
     method: str | None,
     status: Callable[[str], None],
     rhs_factory: Callable[..., Any] | None = None,
+    controller: dict[str, Any] | None = None,
 ) -> tuple[Any, Any, Any, Any, dict[str, Any] | None]:
     status(
-        f"sample_stride={policy.sample_stride} "
+        f"integrator={method or cfg.time.method} sample_stride={policy.sample_stride} "
         f"diagnostics_stride={policy.diagnostics_stride} laguerre_mode={policy.laguerre_mode}"
     )
     stop_condition = _saturation_stop_condition(cfg, ctx, policy)
@@ -817,31 +872,16 @@ def _run_diagnostics(
                 f"(t_min={cfg.time.saturation_t_min or 'auto'}, "
                 f"rel_sem<={float(cfg.time.saturation_rel_sem):.6g})"
             )
-        try:
-            return _run_chunked_diagnostics(
-                cfg,
-                ctx,
-                policy,
-                method=method,
-                status=status,
-                stop_condition=stop_condition,
-                rhs_factory=rhs_factory,
-            )
-        except ValueError as exc:
-            if "implicit factor residual" not in str(exc) or cfg.time.fixed_dt:
-                raise
-            warnings.warn(
-                f"imex-ark3 refused ({exc}); falling back to rk4-pi", stacklevel=2
-            )
-            return _run_chunked_diagnostics(
-                cfg,
-                ctx,
-                policy,
-                method="rk4-pi",
-                status=status,
-                stop_condition=stop_condition,
-                rhs_factory=rhs_factory,
-            )
+        return _run_chunked_diagnostics(
+            cfg,
+            ctx,
+            policy,
+            method=method,
+            status=status,
+            stop_condition=stop_condition,
+            rhs_factory=rhs_factory,
+            controller=controller,
+        )
     status(
         f"running nonlinear diagnostics integrator over {ctx.steps} steps with dt={ctx.dt:.6g}"
     )
@@ -856,7 +896,25 @@ def _run_diagnostics(
         fixed_dt=bool(cfg.time.fixed_dt),
         show_progress=policy.show_progress,
     )
-    if rhs_factory is None:
+    if (
+        controller is not None
+        and rhs_factory is None
+        and (method or cfg.time.method).endswith("rk4-pi")
+    ):
+        (t, diag, G_final, fields_final), controller["next_dt"] = (
+            _continue_nonlinear_diagnostics(
+                ctx.G0,
+                ctx.grid,
+                ctx.geom,
+                ctx.params,
+                initial_dt=jnp.asarray(
+                    ctx.dt_restart or 0.0, dtype=jnp.real(ctx.G0).dtype
+                ),
+                compile_cache={},
+                **kwargs,
+            )
+        )
+    elif rhs_factory is None:
         t, diag, G_final, fields_final = integrate_nonlinear_explicit_diagnostics_state(
             ctx.G0,
             ctx.grid,
@@ -872,6 +930,7 @@ def _run_diagnostics(
             raise RuntimeError("named diagnosed integration requires diagnostics")
         diag = named_diag
     validate_finite_runtime_diagnostics(diag, label="fixed-step nonlinear run")
+    validate_runtime_growth(diag, ctx.gamma_max)
     return t, diag, G_final, fields_final, None
 
 
@@ -972,6 +1031,96 @@ def _diagnostic_run_result(
     )
 
 
+def _run_sheared(
+    cfg: RuntimeConfig,
+    ctx: _RunContext,
+    policy: _DiagnosticPolicy,
+    status: Callable[[str], None],
+) -> tuple[RuntimeNonlinearResult, Any]:
+    """Integrate with the equilibrium ExB shear ``[physics] exb_shear``.
+
+    Shearing coordinates, rk2/rk3/imex (other methods run rk3). The run records
+    time and heat flux, goes to ``t_max`` and does not stop at saturation.
+    Adaptive steps run in fixed-size chunks. A restart (``[init] init_file``,
+    set by the artifact layer from ``[output] restart``) enters through ``ctx.G0``
+    and the shearing time restarts at 0.
+    """
+
+    if cfg.time.collision_split:
+        raise NotImplementedError("exb_shear does not support collision_split")
+    method = cfg.time.method if cfg.time.method in ("rk2", "rk3", "imex") else "rk3"
+    fixed, t_max = bool(cfg.time.fixed_dt), float(cfg.time.t_max)
+    status(f"ExB shear {cfg.physics.exb_shear:.6g} v_ti/a, {method}, fixed_dt={fixed}")
+    run = partial(
+        integrate_nonlinear_sheared_transport,
+        grid=ctx.grid,
+        geom=ctx.geom,
+        params=ctx.params,
+        shear_rate=cfg.physics.exb_shear,
+        method=method,
+        terms=ctx.terms,
+        compressed_real_fft=bool(cfg.time.compressed_real_fft),
+        flux_scale=float(cfg.normalization.flux_scale),
+        differentiable=False,
+        fixed_dt=fixed,
+        dt_min=float(cfg.time.dt_min),
+        dt_max=cfg.time.dt_max,
+        cfl=float(cfg.time.cfl),
+        cfl_fac=resolve_nonlinear_cfl_fac(
+            method, cfg.time.cfl_fac, int(ctx.G0.shape[-5] * ctx.G0.shape[-4])
+        ),
+    )
+    state, times, flux, t, dt = ctx.G0, [], [], 0.0, ctx.dt
+    progress, steps_left = getattr(status, "update", None), ctx.steps
+    while t < t_max * (1.0 - 1.0e-9) and (not fixed or steps_left > 0):
+        steps_now = min(256, steps_left) if fixed else 256
+        trace = run(state, dt=dt, steps=steps_now, initial_time=t, initial_dt=dt)
+        steps_left -= steps_now
+        state = trace.final_state
+        times.append(np.asarray(trace.time))
+        flux.append(np.asarray(trace.heat_flux))
+        t = float(times[-1][-1])
+        dt = float(np.diff(times[-1][-2:])[0]) if times[-1].size > 1 else dt
+        if progress:
+            progress(t, t_max, np.atleast_1d(flux[-1][-1]))
+    t_arr = np.concatenate(times)
+    q_s = np.concatenate(flux).reshape(t_arr.size, -1)
+    zeros: dict[str, Any] = dict.fromkeys(
+        (
+            "gamma_t",
+            "omega_t",
+            "Wg_t",
+            "Wphi_t",
+            "Wapar_t",
+            "particle_flux_t",
+            "energy_t",
+        ),
+        np.zeros_like(t_arr),
+    )
+    diag = SimulationDiagnostics(
+        t=t_arr,
+        dt_t=np.gradient(t_arr),
+        dt_mean=np.asarray(np.mean(np.diff(t_arr, prepend=0.0))),
+        heat_flux_t=q_s.sum(axis=-1),
+        heat_flux_species_t=q_s,
+        particle_flux_species_t=np.zeros_like(q_s),
+        turbulent_heating_t=np.zeros_like(t_arr),
+        turbulent_heating_species_t=np.zeros_like(q_s),
+        **zeros,
+    )
+    validate_finite_runtime_diagnostics(diag, label="sheared nonlinear run")
+    result = _result(
+        ctx,
+        replace(policy, diagnostics_on=True),
+        t=t_arr,
+        diagnostics=diag,
+        fields=None,
+        state=state,
+        summarize_fields=False,
+    )
+    return result, state
+
+
 def _run_once(
     cfg: RuntimeConfig,
     ctx: _RunContext,
@@ -981,16 +1130,45 @@ def _run_once(
     status: Callable[[str], None],
     rhs_factory: Callable[..., Any] | None = None,
 ) -> tuple[RuntimeNonlinearResult, Any]:
+    if cfg.physics.exb_shear != 0.0:
+        return _run_sheared(cfg, ctx, policy, status)
     if (
         not policy.requires_diagnostic_path
         and cfg.time.fixed_dt
         and cfg.time.method not in IMEX_CHAIN_METHODS
     ):
-        return _run_final_state(cfg, ctx, policy, status=status)
+        result, G_final = _run_final_state(cfg, ctx, policy, status=status)
+        return replace(result, integrator=cfg.time.method), G_final
 
-    t, diag, G_final, fields_final, saturation = _run_diagnostics(
-        cfg, ctx, policy, method=method, status=status, rhs_factory=rhs_factory
-    )
+    if cfg.time.state_sharding:
+        status("state_sharding unused: it needs a fixed step and diagnostics off")
+    used, first = method or cfg.time.method, ctx
+    controller: dict[str, Any] = {}
+    while True:
+        try:
+            t, diag, G_final, fields_final, saturation = _run_diagnostics(
+                cfg,
+                first,
+                policy,
+                method=used,
+                status=status,
+                rhs_factory=rhs_factory,
+                controller=controller,
+            )
+            break
+        except ValueError as exc:
+            if "implicit factor residual" not in str(exc) or cfg.time.fixed_dt:
+                raise
+            # The factor is built at the first step, the deck's dt, not at the step
+            # the controller settles on: retry smaller before leaving the stepper.
+            if first.dt > ctx.dt / 16:
+                first = replace(first, dt=first.dt / 4)
+                status(f"{used} refused ({exc}); retrying at dt={first.dt:.3g}")
+                continue
+            message = f"{used} refused ({exc}); using rk4-pi"
+            warnings.warn(message, RuntimeWarning, stacklevel=2)
+            status(message)
+            used, first = "rk4-pi", ctx
     result = _diagnostic_run_result(
         ctx,
         policy,
@@ -1001,7 +1179,9 @@ def _run_once(
         saturation=saturation,
         status=status,
     )
-    return result, G_final
+    if not cfg.time.fixed_dt and used.endswith("rk4-pi") and "next_dt" in controller:
+        result = replace(result, dt_next=float(controller["next_dt"]))
+    return replace(result, integrator=used), G_final
 
 
 def _run_sharded(
@@ -1116,9 +1296,15 @@ def run_runtime_nonlinear(
     show_progress: bool = False,
     status_callback: Callable[[str], None] | None = None,
     prepare_only: bool = False,
+    initial_state: Any = None,
+    initial_dt: float | None = None,
     _progress: tuple[float, float] | None = None,
+    warn_resolution: bool = True,
 ) -> Any:
     """Run a nonlinear point using the unified runtime config path.
+
+    ``initial_state`` replaces the initial condition with a state held in
+    memory, as the checkpoint loop passes one chunk's end to the next.
 
     ``prepare_only`` returns the compiled prepared simulation instead (the
     :func:`prepare` path). ``ky_target``, ``kx_target``, ``Nl`` and ``Nm`` default to the deck's
@@ -1137,6 +1323,10 @@ def run_runtime_nonlinear(
     # Resolved before any geometry or grid work so an unroutable [parallel]
     # request fails immediately instead of after a long serial run.
     plan = resolve_nonlinear_parallel_plan(cfg.parallel)
+    if cfg.physics.exb_shear != 0.0 and (prepare_only or plan is not None):
+        raise NotImplementedError("exb_shear runs through gkx.solve on one device")
+    if np.size(cfg.physics.zonal_flow) and plan is not None:
+        raise NotImplementedError("zonal_flow does not support [parallel] sharding")
     status = (
         status_callback
         if status_callback is not None
@@ -1153,9 +1343,20 @@ def run_runtime_nonlinear(
         status=status,
         sharded=plan is not None or cfg.time.state_sharding is not None,
     )
+    if warn_resolution:
+        warn_below_minimum_resolution(
+            Nl=Nl,
+            Nm=Nm,
+            Nz=int(ctx.grid.z.size),
+            moments=getattr(ctx.params, "moments", None),
+        )
     if method == "auto":
         method = cfg.time.method
     ctx = replace(ctx, progress=_progress)
+    if initial_state is not None:
+        ctx = replace(ctx, G0=jnp.asarray(initial_state, dtype=ctx.G0.dtype))
+    if initial_dt is not None:
+        ctx = replace(ctx, dt_restart=initial_dt)
     policy = _diagnostic_policy(
         cfg,
         diagnostics=diagnostics,

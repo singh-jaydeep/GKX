@@ -28,6 +28,7 @@ from gkx.operators.linear.params import (
     LinearTerms,
     _x64_enabled,
     collision_model_for,
+    collisions_off,
     linear_terms_to_term_config,
     Species,
     build_linear_params,
@@ -374,11 +375,10 @@ def _resolve_runtime_hl_dims(
         fallback = (
             _RUNTIME_NONLINEAR_HL_FALLBACK if nonlinear else _RUNTIME_LINEAR_HL_FALLBACK
         )
-        return cfg.with_species_fallback(
-            int(Nl or cfg.run.Nl or fallback[0]),  # argument, deck [run], fallback
-            int(Nm or cfg.run.Nm or fallback[1]),
-            _SPECIES_HL_FALLBACK,
-        )
+        nl, nm = Nl or cfg.run.Nl, Nm or cfg.run.Nm  # argument, then deck [run]
+        if not (nl or nm):  # nothing named: per-species fallbacks
+            return cfg.with_species_fallback(*fallback, _SPECIES_HL_FALLBACK)
+        return cfg, int(nl or fallback[0]), int(nm or fallback[1])
     _raise_unsupported_reduced_model(cfg)
 
 
@@ -456,6 +456,8 @@ def build_runtime_linear_params(
     )
 
     species, nu_ei = _species_to_linear(cfg.species), cfg._electron_ion_rates()
+    if collisions_off(cfg.time.collision_operator):
+        species, nu_ei = [replace(s, nu=0.0) for s in species], None
     has_kinetic_electron = any(float(s.charge) < 0.0 for s in species)
     has_kinetic_ion = any(float(s.charge) > 0.0 for s in species)
     if cfg.physics.adiabatic_electrons and cfg.physics.adiabatic_ions:
@@ -510,7 +512,7 @@ def build_runtime_linear_params(
     damping = (float(cfg.collisions.nu_hermite), float(cfg.collisions.nu_laguerre))
     damped = np.isfinite(damping).all() and min(damping) >= 0.0 < max(damping)
     if model == "dougherty" and not damped and cfg.physics.collisions:
-        if cfg.terms.collisions and any(s.nu > 0.0 for s in cfg.species):
+        if cfg.terms.collisions and any(s.nu > 0.0 for s in species):
             raise ValueError(
                 "Lenard-Bernstein grows at about nu without damping; set nu_hermite "
                 f"and nu_laguerre finite, non-negative, one positive (got {damping})"
@@ -586,8 +588,9 @@ def build_runtime_linear_terms(
     em_on = bool(cfg.physics.electromagnetic)
     use_apar = em_on and bool(cfg.physics.use_apar)
     use_bpar = em_on and bool(cfg.physics.use_bpar)
+    rated = not collisions_off(cfg.time.collision_operator)
     collisions_on = bool(cfg.physics.collisions) and (
-        custom_collisions or any(float(sp.nu) != 0.0 for sp in cfg.species)
+        custom_collisions or any(float(sp.nu) != 0.0 for sp in cfg.species) and rated
     )
     hyper_on = bool(cfg.physics.hypercollisions)
     return LinearTerms(
@@ -771,10 +774,12 @@ def _load_initial_state_from_file(
             nz=nz,
             ky_layout=ky_layout,
         )
-    raw = np.fromfile(path, dtype=np.complex64)
     nyc = nyc_from_ny(ny)
     expected_nyc = nspecies * Nl * Nm * nyc * nx * nz
     expected_full = nspecies * Nl * Nm * ny * nx * nz
+    # No header: a complex128 file is twice the bytes of either complex64 size.
+    wide = path.stat().st_size in (16 * expected_nyc, 16 * expected_full)
+    raw = np.fromfile(path, dtype=np.complex128 if wide else np.complex64)
     if raw.size == expected_nyc:
         arr = _reshape_netcdf_state(
             raw, nspec=nspecies, nl=Nl, nm=Nm, nyc=nyc, nx=nx, nz=nz
@@ -885,9 +890,7 @@ def _scaled_restart_state(
         nz=grid.z.size,
         ky_layout=source_ky_layout(grid),
     )
-    return np.asarray(loaded_state, dtype=np.complex64) * np.complex64(
-        float(cfg.init.init_file_scale)
-    )
+    return np.asarray(loaded_state) * float(cfg.init.init_file_scale)
 
 
 def _species_targets(cfg: RuntimeConfig, nspecies: int) -> tuple[int, ...]:
@@ -1138,7 +1141,7 @@ def _build_initial_condition(
                 geom,
                 build_runtime_linear_params(cfg, Nm=Nm, geom=geom),
             ),
-            dtype=np.complex64,
+            dtype=loaded_state.dtype,
         )
     amp = float(cfg.init.init_amp)
     builder = _InitialConditionBuilder(

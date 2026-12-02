@@ -202,13 +202,12 @@ parameter path, and autodiff against finite-difference Jacobians
 .. code-block:: bash
 
    pip install vmex
-   python examples/10_vmex_optimization/run.py   # set WIRING_RUN = True first for a tiny CPU check
+   python examples/10_vmex_optimization/run.py
 
-Adds the nonlinear heat flux, differentiated through a post-saturation window,
-to a VMEX quasi-axisymmetry objective and optimizes the boundary in stages. It
-prints each stage's terms and writes ``summary.json``, the optimized input and
-``wout``. The default ladder is a GPU research run; :doc:`stellarator_optimization`
-states the scope of the result.
+Lowers the summed linear ITG growth rate of a QA equilibrium over a few
+boundary coefficients at fixed aspect ratio and mean iota, after checking one
+Jacobian column against finite differences. About a minute on a laptop CPU;
+see :doc:`stellarator_optimization`.
 
 11. Parallel scans
 ------------------
@@ -265,3 +264,38 @@ the GAM-averaged residual next to it (0.099 at :math:`(N_l,N_m)=(6,16)`, which f
 towards the formula as velocity space is resolved). The research path adds collisions:
 every operator relaxes the residual to about 0.006 at :math:`\nu a/v_{ti}=0.05`
 (:doc:`validation`).
+
+15. Mirror
+----------
+
+.. code-block:: bash
+
+   gkx examples/15_mirror/case.toml
+   python examples/15_mirror/run.py
+
+A paraxial mirror cell with mirror ratio 4 (:ref:`mirror-geometry`) and an ion
+temperature gradient. The growth rate follows the interchange estimate
+:math:`k_y\sqrt{2(a/L_T)\langle c_v\rangle}` to 3% for
+:math:`k_y\rho_i\le0.15` (0.057 at 0.1); with a uniform field or the gradient
+reversed it is at most 0.006. The mode peaks at the midplane, where the curvature
+is unfavourable; the script draws it growing in the :math:`(z, y)` plane as
+``mirror.webp``.
+
+16. Stellarator-mirror hybrid
+-----------------------------
+
+.. code-block:: bash
+
+   pip install vmex
+   python examples/16_mirror_hybrid/run.py
+   gkx examples/16_mirror_hybrid/case.toml
+
+VMEX solves a zero-current racetrack with two straight mirror legs, and
+``gkx.geometry.from_vmex_mirror`` takes one closed field line from it. The
+script writes the line with ``gkx.geometry.write_geometry_netcdf`` to the
+``geometry_file`` the deck names, so the CLI then runs the same line. The ITG
+growth rate at :math:`a/L_T=6` is 0.10-0.21 :math:`v_{ti}/a` for
+:math:`k_y\rho_i` = 0.26-1.05 at :math:`(N_l,N_m)=(8,16)`, within 0.1% of
+:math:`(16,24)`; the drive-free floor of the same operator is below
+:math:`-10^{-5}` (:ref:`mirror-geometry` and the closed VMEX mirror section of
+:doc:`geometry`).

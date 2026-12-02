@@ -11,6 +11,7 @@ from collections.abc import Sequence
 
 from gkx.diagnostics.modes import ModeSelection
 from gkx.diagnostics import SimulationDiagnostics
+from gkx.diagnostics_contract import step_status_payload
 from gkx.terms.config import FieldState
 from gkx.solvers.linear.implicit import (
     implicit_solve_payload,
@@ -274,6 +275,10 @@ class RuntimeNonlinearResult(_ResultArtifacts):
     saturation: dict[str, Any] | None = None
     # Every GMRES solve of an IMEX run; None for explicit methods.
     implicit_solve: ImplicitSolveSummary | None = None
+    # The stepper that ran, which differs from the requested one after a fallback.
+    integrator: str | None = None
+    # The adaptive controller's next step, written to the restart file.
+    dt_next: float | None = None
     # Actual normalized dimensions survive omission of the large state array.
     _state_shape: tuple[int, ...] | None = None
 
@@ -298,6 +303,7 @@ class RuntimeNonlinearResult(_ResultArtifacts):
             "n_samples": int(t.size),
             "ky_selected": self.ky_selected,
             "kx_selected": self.kx_selected,
+            "integrator": self.integrator,
             "wall_seconds": self.wall_seconds,
             "saturated": saturation.get("saturated"),
             "saturation_status": saturation.get("status"),
@@ -306,6 +312,7 @@ class RuntimeNonlinearResult(_ResultArtifacts):
             "window_tmin": saturation.get("window_tmin"),
             "window_tmax": saturation.get("window_tmax"),
             **implicit_solve_payload(self.implicit_solve),
+            **step_status_payload(self.diagnostics),
         }
 
     def to_dataset(self) -> dict[str, Any]:

@@ -20,7 +20,9 @@ Resolution and time-step defaults
   ``Nl`` (Laguerre) and ``Nm`` (Hermite), the fallback is
   ``(Nl, Nm) = (12, 24)`` for linear runs and ``(4, 8)`` for nonlinear runs;
   a deck with kinetic electrons gets per-species counts instead (see
-  :ref:`per-species-moments`). Set both explicitly for any result you report.
+  :ref:`per-species-moments`). Set both explicitly for any result you report;
+  with kinetic electrons a named pair applies to the electrons too, so set
+  their counts in ``[[species]]``.
 - ky layout. ``[grid] ky_layout = "half"`` (default) stores the ``1 + Ny // 2``
   non-negative rows; ``"full"`` stores the two-sided ``ky`` axis of length
   ``Ny`` (``gkx.core_ky_layout``). Results do not depend on the choice: they
@@ -184,18 +186,20 @@ Keys in ``[time]`` besides ``t_max``, ``dt`` and ``method``:
 - ``compressed_real_fft`` (default ``true``): compressed real-FFT nonlinear
   bracket; ``false`` uses a full complex FFT and requires two-sided
   ``ky_layout = "full"`` storage. A half-spectrum state is refused.
-- ``compact_modes`` (default ``false``, experimental): the explicit
-  ``rk3``, ``rk4`` and ``rk4-pi`` nonlinear step carries only the kept 2/3
-  ``(ky, kx)`` block and zero-pads it for the bracket transforms. The state,
-  restart files and diagnostics are unchanged, and the result equals the
-  full-grid step to round-off. Adiabatic electrons, electrostatic, linked
-  boundary, ``ky_layout = "half"`` and ``lenard_bernstein`` or no collisions
-  only; other inputs are refused by name. Measured on one RTX A4000, load
-  average 3 to 8 (timings are upper bounds), commit 7638098a, Cyclone G1 deck
-  192 x 64 x 24 at (4, 8), ``rk4-pi``: float32 28.2 to 22.5 ms per step
-  (1.25x); with ``nu_ii = 0.01`` 30.1 to 23.9 ms per step and 392 to 314 s
-  warm to ``t = 1000``; float64 95.8 to 74.1 ms per step (1.29x). Peak device
-  memory did not change (1.64 GB float32).
+- ``compact_modes`` (default ``true``): every explicit and chain-IMEX
+  nonlinear step carries only the ``(ky, kx)`` modes the 2/3 rule keeps and
+  zero-pads them for the bracket transforms; the state, restart files and
+  diagnostics keep the full grid. It covers every collision operator, adiabatic
+  and kinetic electrons, electromagnetic runs, linked and periodic boundaries
+  and per-species moment counts, and equals the full-grid step to float64
+  round-off. Runs it cannot carry exactly take the full grid: ``ky_layout =
+  "full"``, ``non_twist = true``, ``nonlinear_dealias = false``, a pinned mode or
+  external field, ``state_sharding``, or a starting state with power outside
+  the kept modes. ``false`` forces the full grid. One RTX A4000, float32,
+  ``rk4``, Landau: Cyclone 96 x 96 x 24 at (4, 8) 25.9 to 19.2 ms per step, at
+  (6, 12) 62.8 to 44.8; stellarator 96 x 96 x 48 at (4, 8) 53.8 to 37.1;
+  kinetic electrons 64 x 64 x 24 at (4, 16) 183 to 121. Laptop CPU, float64,
+  Cyclone 48 x 48 x 16 at (4, 8): 95.5 to 75.1.
 - ``checkpoint`` (default ``false``): rematerialize fixed-step explicit
   nonlinear scans during reverse-mode differentiation. This reduces retained
   intermediates at the cost of recomputation, including diagnosed and prepared
@@ -305,7 +309,9 @@ implemented models are selected and parameterized.
 For slab benchmarks, set ``model = "slab"``. Optional slab-specific keys are
 ``z0`` (sets ``gradpar = 1/z0`` when positive, matching the reference slab domain
 normalization) and ``zero_shat = true`` (forces the zero-shear slab metric
-``gds2 = 1, gds21 = 0, gds22 = 1``).
+``gds2 = 1, gds21 = 0, gds22 = 1``). ``model = "mirror"`` is a periodic
+paraxial mirror cell set by ``mirror_ratio``, ``z0`` and ``rhoc``
+(:ref:`mirror-geometry`).
 It also accepts ``model = "imported-netcdf"`` with
 ``geometry_file = "external_geometry.nc"`` to run from imported sampled
 field-line geometry instead of the analytic ``s-alpha`` model. The imported
@@ -334,6 +340,14 @@ For ``model = "vmec"`` the field-line length is ``geometry.npol``. ``grid.nperio
 only supplies ``npol = 2 * nperiod - 1`` when ``npol`` is unset; a deck that sets
 both with different values is rejected, because the grid is rebuilt from the
 sampled geometry and ``nperiod`` would be ignored.
+For VMEC, ``grid.ntheta`` is the total number of points along the line over
+``[-npol pi, npol pi]``, as in GX (``ntheta`` with ``npol``), stella (``nzed``) and
+GENE (``nz0`` with ``n_pol``); it is not a count per turn. The points per turn
+are ``ntheta / npol``. Analytic geometry counts ``ntheta`` per ``2 pi`` segment
+instead, so ``Nz = ntheta (2 nperiod - 1)``. Resolve at least 48 points per
+turn and 16 per field period crossed in one turn (``nfp / |iota|`` periods), that is
+``ntheta >= npol max(48, 16 nfp / abs(iota))``; growth rates on four- and five-period
+stellarators did not converge below that.
 When ``geometry_file`` is set for ``model = "vmec"``, GKX regenerates
 that target instead of reusing a stale file from an older VMEC conversion.
 For VMEC ``fix aspect`` runs, GKX follows the helper default contract and
@@ -524,7 +538,7 @@ rates and departures from the stepper carry a comment (:ref:`common-deck`).
    "``z_min``","float","``-3.141592653589793``","Lower end of the field-line coordinate when ``ntheta`` is unset."
    "``z_max``","float","``3.141592653589793``","Upper end of the field-line coordinate when ``ntheta`` is unset."
    "``y0``","float","unset","Binormal box parameter; the ky spacing is ``1/y0``. Overrides ``Ly``."
-   "``ntheta``","int","unset","Points per poloidal turn; sets ``Nz = ntheta * zp`` and the span ``+-pi zp``."
+   "``ntheta``","int","unset","Analytic geometry: points per ``2 pi`` segment, so ``Nz = ntheta * zp`` over ``+-pi zp``. VMEC: total points along the line over ``[-npol pi, npol pi]``, as in GX, stella and GENE."
    "``nperiod``","int","unset","Poloidal turns kept on each side of the centre; gives ``zp = 2 nperiod - 1``."
    "``zp``","int","unset","Number of ``2 pi`` segments along the field line; derived from ``nperiod`` when unset."
    "``ky_layout``","str","``""half""``","``half`` stores the non-negative ky rows, ``full`` the two-sided axis; results agree."
@@ -558,9 +572,9 @@ rates and departures from the stepper carry a comment (:ref:`common-deck`).
    "``collision_split``","bool","unset","Unset: explicit steppers apply the collision operator once per step. ``true`` also splits the hypercollisions; ``false`` splits neither."
    "``collision_interval``","int","``1``","Apply the split collision operator every N steps with N times the step. N > 1 requires a single fixed-step diagnostic scan with an active explicit collision split and a step count divisible by N. Adaptive horizons, host chunks, checkpoint/restart and sharding require N = 1."
    "``collision_scheme``","str","``""implicit""``","Split update: ``implicit``, ``exp``, ``sts`` or ``rkc``."
-   "``collision_operator``","str","``""landau""``","Collision model: ``landau``, ``none``, ``lenard_bernstein``, ``sugama``, ``improved_sugama``, ``coulomb``, ``coulomb_finite_kperp``."
+   "``collision_operator``","str","``""landau""``","Collision model: ``landau``, ``none``, ``lenard_bernstein``, ``sugama``, ``improved_sugama``, ``coulomb``, ``coulomb_finite_kperp``. ``none`` switches collisions off whatever the species ``nu``."
    "``compressed_real_fft``","bool","``true``","Evaluate the nonlinear bracket on the half spectrum with paired real FFTs."
-   "``compact_modes``","bool","``false``","Experimental: carry only the kept 2/3 modes inside the explicit nonlinear step."
+   "``compact_modes``","bool","``true``","Explicit nonlinear step on the kept 2/3 modes only, where that is exact; ``false`` forces the full grid."
    "``nonlinear_dealias``","bool","``true``","Apply the 2/3 dealiasing mask to the nonlinear term."
    "``laguerre_nonlinear_mode``","str","``""grid""``","Laguerre treatment of the bracket: ``grid`` or ``spectral``."
    "``run_to``","str","``""saturation""``","Nonlinear stop: ``saturation`` ends the run at a stationary heat flux, ``t_max`` runs the full horizon."
@@ -576,11 +590,11 @@ rates and departures from the stepper carry a comment (:ref:`common-deck`).
    :header: "Key", "Type", "Default", "Meaning"
    :widths: 18, 9, 14, 59
 
-   "``model``","str","``""s-alpha""``","Geometry: ``s-alpha``, ``miller``, ``slab``, ``vmec``, ``imported-netcdf``."
+   "``model``","str","``""s-alpha""``","Geometry: ``s-alpha``, ``slab``, ``mirror``, ``miller``, ``vmec``, ``desc``, ``gvec``, ``imported-netcdf``."
    "``geometry_backend``","str","``""auto""``","Backend that builds the Miller or VMEC field-line geometry; ``auto`` picks one."
    "``geometry_file``","str","unset","Imported ``*.eik.nc`` file, or the output path of a generated one."
-   "``vmec_file``","str","unset","VMEC or VMEX ``wout`` file for ``model = """"vmec""""``."
-   "``rhoc``","float","``0.5``","Miller flux-surface minor radius over ``a``."
+   "``vmec_file``","str","unset","Equilibrium file for ``vmec``, ``desc`` or ``gvec``; ``equilibrium_file`` is the same key and picks the model from the suffix (``.nc``, ``.h5``, ``.dat``)."
+   "``rhoc``","float","``0.5``","Miller flux-surface minor radius over ``a``; ``mirror``: midplane tube radius."
    "``R_geo``","float","unset","Miller reference major radius; ``R0`` when unset."
    "``shift``","float","``0.0``","Miller Shafranov shift derivative."
    "``akappa``","float","``1.0``","Miller elongation."
@@ -597,7 +611,7 @@ rates and departures from the stepper carry a comment (:ref:`common-deck`).
    "``betaprim``","float","unset","Pressure gradient ``d beta/d rho`` of the local equilibrium."
    "``q``","float","``1.4``","Safety factor of the analytic geometry."
    "``s_hat``","float","``0.8``","Magnetic shear of the analytic geometry."
-   "``z0``","float","unset","Slab length; sets ``gradpar = 1/z0``."
+   "``z0``","float","unset","Slab length, or mirror cell length over 2 pi; sets ``gradpar = 1/z0``."
    "``zero_shat``","bool","``false``","Slab with zero shear."
    "``epsilon``","float","``0.18``","Inverse aspect ratio of the ``s-alpha`` model."
    "``R0``","float","``1.0``","Major radius over ``a``."
@@ -606,6 +620,7 @@ rates and departures from the stepper carry a comment (:ref:`common-deck`).
    "``drift_scale``","float","``1.0``","Magnetic-drift convention: 1 standard, 2 doubled."
    "``kperp2_bmag``","bool","``true``","Include the ``1/B^2`` factor in ``k_perp^2``."
    "``bessel_bmag_power``","float","``0.0``","Power of ``1/B`` in the Bessel argument."
+   "``mirror_ratio``","float","``1.0``","``mirror``: throat over midplane field strength."
 
 ``[init]``
 ^^^^^^^^^^
@@ -646,6 +661,8 @@ rates and departures from the stepper carry a comment (:ref:`common-deck`).
    "``adiabatic_ions``","bool","``false``","Boltzmann ion response; no kinetic ion species."
    "``tau_e``","float","``1.0``","Adiabatic-species temperature ratio ``T_i/T_e``."
    "``beta``","float","``0.0``","Reference plasma beta."
+   "``exb_shear``","float","``0.0``","Equilibrium ExB shearing rate ``gamma_E`` in ``v_ti/a`` (GX ``g_exb`` sign); nonzero selects the shearing-coordinate integrator, see :doc:`numerics`."
+   "``zonal_flow``","list or str","``[]``","Imposed static zonal potential in the nonlinear ExB advection only, as cosine amplitudes ``a_n`` (``phi_ext = sum a_n cos(2 pi n x/Lx)``) or the path of a two-column ``x phi_ext`` text file spanning the built box (a profile of another length is refused and the error reports the built ``Lx``; the linked boundary can change the deck's ``Lx``); see :doc:`numerics`. Needs ``nonlinear = true``."
    "``collisions``","bool","``true``","Enable the collision operator."
    "``hypercollisions``","bool","``true``","Enable the hypercollision damping of high moments."
 
@@ -1086,9 +1103,9 @@ prints ``species moments: ion 12 x 32, electron 6 x 48`` beside ``moments``.
 *Fallback.* A deck with two kinetic species whose thermal speeds differ by
 a factor of 4 or more (kinetic electrons) that names no ``Nl`` or ``Nm``, in
 ``[run]``, on the call or in a species table, takes per-species counts: linear
-ions (12, 32) and electrons (6, 48); nonlinear ions (4, 8) and electrons (4, 48). The rule keys on the resolved pair being the generic fallback, so
-naming exactly (12, 24) (linear) or (4, 8) (nonlinear) is read as naming none;
-name any other pair, or any species count, to turn it off. The evidence is in
+ions (12, 32) and electrons (6, 48); nonlinear ions (4, 8) and electrons (4, 48). A pair named in
+``[run]`` or on the call, (4, 8) included, is used as given for every species
+and turns the rule off, as does any species count. The evidence is in
 :doc:`guidance`.
 
 *What a count changes.* A species keeps its moments below its counts; the ones

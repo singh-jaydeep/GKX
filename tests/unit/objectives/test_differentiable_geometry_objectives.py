@@ -260,6 +260,95 @@ def test_flux_tube_geometry_from_mapping_rejects_bad_contracts() -> None:
         flux_tube_geometry_from_mapping(bad)
 
 
+def _vacuum_torus_mapping(gradpar: float) -> dict[str, object]:
+    """Large-aspect vacuum torus, B = B0 R0 / R (epsilon = 0.1).
+
+    With iota = 0 the field is purely toroidal, so b.grad(theta) = 0 exactly.
+    """
+
+    mapping = _sample_mapping()
+    theta = np.asarray(mapping["theta"])
+    mapping["bmag"] = 1.0 / (1.0 + 0.1 * np.cos(theta))
+    mapping["gradpar"] = gradpar * np.ones_like(theta)
+    return mapping
+
+
+def test_flux_tube_geometry_from_mapping_refuses_vanishing_gradpar() -> None:
+    # gradient_measurements 2.6: gradpar 3e-14 at iota near 0 was accepted silently.
+    with pytest.raises(ValueError, match="gradpar"):
+        flux_tube_geometry_from_mapping(_vacuum_torus_mapping(0.0))
+
+    def observables(gradpar):
+        mapping = _vacuum_torus_mapping(0.0)
+        mapping["gradpar"] = gradpar * jnp.ones_like(jnp.asarray(mapping["theta"]))
+        geom = flux_tube_geometry_from_mapping(mapping, validate_finite=False)
+        return jnp.append(flux_tube_geometry_observables(geom), geom.gradpar_value)
+
+    traced = jax.jit(observables)
+    assert np.all(np.isnan(np.asarray(traced(0.0))))
+    # Seeded QA mapping of the same report: gradpar = 0.0345 is unchanged.
+    out = np.asarray(traced(0.0345))
+    assert np.all(np.isfinite(out))
+    assert out[-1] == pytest.approx(0.0345, rel=1e-6)
+    geom = flux_tube_geometry_from_mapping(_vacuum_torus_mapping(0.0345))
+    assert geom.gradpar() == pytest.approx(0.0345, rel=1e-12)
+
+
+def test_vmex_discovery_finds_a_checkout_named_after_the_repository(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # `git clone https://github.com/uwplasma/VMEX` creates VMEX/; a lowercase
+    # vmex/ from an older clone must keep working, and on a case-insensitive
+    # file system the two names must not list the same checkout twice. Where
+    # both directories can exist, vmex comes first, as before the rename.
+    import gkx.geometry.backend_discovery as discovery
+
+    checkout = tmp_path / "local" / "VMEX"
+    checkout.mkdir(parents=True)
+    expected = [checkout]
+    if not (tmp_path / "local" / "vmex").exists():
+        (tmp_path / "local" / "vmex").mkdir()
+        expected.insert(0, tmp_path / "local" / "vmex")
+    monkeypatch.setattr(discovery.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(discovery, "_find_importable_module", lambda name, paths: None)
+    monkeypatch.delenv("GKX_VMEX_PATH", raising=False)
+    monkeypatch.delenv("VMEX_PATH", raising=False)
+
+    paths = discovery.discover_differentiable_geometry_backends()["vmex_paths"]
+
+    assert [Path(path) for path in paths if Path(path).is_relative_to(tmp_path)] == [
+        path.resolve() for path in expected
+    ]
+
+
+def test_vmex_discovery_keeps_a_vmex_imported_from_a_lowercase_checkout(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # An older clone lives in vmex/. Re-importing vmex drops its pytree
+    # registrations, so discovery must keep the module it already imported,
+    # including on a case-insensitive file system where VMEX also reaches it.
+    import gkx.geometry.backend_discovery as discovery
+
+    checkout = tmp_path / "local" / "vmex"
+    (checkout / "vmex").mkdir(parents=True)
+    (checkout / "vmex" / "__init__.py").write_text("", encoding="utf-8")
+    source = tmp_path / "local" / "GKX" / "src" / "gkx" / "geometry" / "discovery.py"
+    monkeypatch.setattr(discovery, "__file__", str(source))
+    monkeypatch.setattr(discovery.Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("GKX_VMEX_PATH", raising=False)
+    monkeypatch.delenv("VMEX_PATH", raising=False)
+    for name in [m for m in sys.modules if m == "vmex" or m.startswith("vmex.")]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.syspath_prepend(str(checkout))
+    imported = __import__("vmex")
+    monkeypatch.setitem(sys.modules, "vmex", imported)
+
+    paths = discovery.discover_differentiable_geometry_backends()["vmex_paths"]
+
+    assert [Path(path).samefile(checkout) for path in paths] == [True]
+    assert sys.modules["vmex"] is imported
+
+
 def test_differentiable_backend_path_helpers_prefer_configured_checkout(
     tmp_path: Path, monkeypatch
 ) -> None:

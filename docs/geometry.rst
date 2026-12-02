@@ -67,9 +67,10 @@ For direct comparison with published Cyclone base case benchmarks,
 
 - ``y0`` sets the minimum binormal wave number via :math:`k_y \rho = 1/y_0`.
   Internally this maps to ``Ly = 2\pi y0`` so that the FFT grid spacing matches.
-- ``ntheta`` and ``nperiod`` (or ``zp``) control the parallel grid. We set
-  :math:`Z_p = 2\,nperiod-1` and choose ``Nz = ntheta * Zp``, which spans
-  :math:`[-\pi Z_p, \pi Z_p)`.
+- ``ntheta`` and ``nperiod`` (or ``zp``) control the parallel grid. For analytic
+  geometry we set :math:`Z_p = 2\,nperiod-1` and choose ``Nz = ntheta * Zp``,
+  which spans :math:`[-\pi Z_p, \pi Z_p)`. For ``model = "vmec"``, ``ntheta`` is
+  the total number of points over :math:`[-\pi n_{pol}, \pi n_{pol}]`.
 
 Curvature and grad-B drift
 --------------------------
@@ -111,6 +112,53 @@ The slab overrides are:
   ``gds21 = 0``, ``gds22 = 1`` and the effective solver shear is zero
 
 Unit tests lock this contract.
+
+.. _mirror-geometry:
+
+Mirror Model
+------------
+
+``geometry.model = "mirror"`` is a paraxial, axisymmetric vacuum mirror around
+a straight axis. One cell, throat to throat, spans :math:`z/z_0\in[-\pi,\pi)`
+with on-axis field and flux-conserving tube radius
+
+.. math::
+
+   b = \frac{B}{B_0} = 1 + (R-1)\sin^2\frac{z}{2z_0},\qquad
+   r = r_0\, b^{-1/2},
+
+where :math:`R` is ``mirror_ratio``, :math:`z_0` is ``z0`` (``gradpar = 1/z0``)
+and :math:`r_0` is ``rhoc``, all lengths in :math:`a`; :math:`r(z)` conserves
+the flux :math:`r^2B/2` (Kotelnikov & Zeng, arXiv:2011.14555, Eq. (2)). With :math:`x\propto\psi`
+and :math:`y=-r_0\varphi`, :math:`|\nabla x|^2=|\nabla y|^2=b` and
+:math:`\nabla x\cdot\nabla y=0`, so ``gds2 = gds22 = bmag``, ``gds21 = 0`` and
+``s_hat = 0``. The paraxial field :math:`B_r=-rB'/2`, :math:`B_z=B-r^2B''/4`
+gives the curvature of the line, :math:`\kappa_r = r[3(B'/B)^2/4-B''/(2B)]`,
+and, in vacuum, ``cvdrift = gbdrift``
+:math:`=r_0[b''/(2b^2)-3b'^2/(4b^3)]/z_0^2` (primes are :math:`d/d\theta`):
+positive (unfavourable) around the midplane, negative near the throats
+(Post, Nucl. Fusion 27, 1579 (1987); Ryutov et al., Phys. Plasmas 18, 092301
+(2011)). ``bgrad = gradpar d ln b/dz`` and ``cvdrift0 = gbdrift0 = 0``. At
+``mirror_ratio = 1`` the arrays are those of the shear-free slab.
+
+The parallel boundary is periodic: the cell is one of a closed chain of
+identical mirrors. Open mirrors, with end losses, a loss-cone distribution and
+sheath or ambipolar boundaries, are not modelled (see below).
+``tests/unit/geometry/test_mirror.py`` checks the coefficients against the
+field line :math:`r(z)` and the slab, and the growth rate of the ion
+temperature-gradient interchange against
+:math:`\gamma = k_y\sqrt{2(a/L_T)\langle c_v\rangle}`: the leading order of
+:math:`\gamma^2=\omega_T\langle\omega_D\rangle` in the fast-transit flute regime
+(:math:`k_\parallel v_{ti}\approx1\gg\gamma`) for adiabatic electrons with
+:math:`T_e=T_i`, with :math:`c_v` averaged over the flux-tube volume
+(:math:`dl/B`, the Rosenbluth-Longmire integral). GKX is 2-6% above it at
+:math:`R=2, 4`, and at :math:`R=4` the rate moves from 0.0572 at
+:math:`(N_l,N_m)=(4,12)` to 0.0589 at :math:`(8,32)`. Reversing the gradient or
+switching off the drifts leaves 8-10% of the growth rate. With no gradient the
+deck's :math:`|k_z|` hypercollisions (exponent :math:`N_m/2`) leave a growth
+rate of at most :math:`10^{-3}` (1.8% of the drive) from :math:`(4,12)` to
+:math:`(8,32)`; without them the grid-scale streaming-mirror mode described
+under the closed VMEX mirror below grows at 1.0-2.6 :math:`v_{ti}/a`.
 
 Geometry Data Contract
 ----------------------
@@ -169,8 +217,8 @@ VMEC runtime bridge
 
 With ``geometry.model = "vmec"``, the runtime generates a ``*.eik.nc`` file
 from a VMEC WOUT (``gkx.geometry.vmec_eik``) and then re-enters the imported
-contract above. When GKX chooses the output path, the file is cached by input
-content and VMEC file timestamp. An explicit ``geometry_file`` is treated as an
+contract above. When GKX chooses the output path, the file is cached in the
+user cache directory (below) by input content and VMEC file timestamp. An explicit ``geometry_file`` is treated as an
 output target and regenerated, never reused. For ``fix aspect`` cases the
 bridge leaves ``x0`` unset, so the flux-tube cut is chosen from ``y0`` and the
 geometry. ``geometry.vmec_file`` expands environment variables and ``~``.
@@ -183,15 +231,33 @@ The shipped runtime decks point to relative ``wout_*.nc`` paths under
 DESC and GVEC equilibria
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-``geometry.model = "desc"`` takes a DESC equilibrium (``.h5``) and
-``geometry.model = "gvec"`` a GVEC state file (``GVEC_State_*.dat``, with its
-``parameter.ini`` beside it). The path goes in ``geometry.vmec_file``; the other
-``[geometry]`` keys (``torflux``, ``alpha``, ``npol``) mean what they mean for
-VMEC. GKX samples the equilibrium on 16 flux surfaces in the code's own
+One key takes all three equilibrium formats; the model follows from the suffix
+(``.nc`` VMEC wout, ``.h5`` DESC output, ``.dat`` GVEC state with its
+``parameter.ini`` beside it) unless ``geometry.model`` is set:
+
+.. code-block:: toml
+
+   [geometry]
+   equilibrium_file = "qa.desc.h5"  # or wout_qa.nc, or GVEC_State_0000_00000000.dat
+   torflux = 0.5
+
+.. code-block:: python
+
+   import gkx
+
+   case = gkx.load("examples/02_linear_stellarator/case_desc.toml")
+   scan = gkx.scan(case, [0.2, 0.4])
+
+``geometry.vmec_file`` with ``model = "desc"`` or ``"gvec"`` still works. A GVEC
+directory with no ``parameter.ini`` and several ``.ini`` files is an error. The
+other ``[geometry]`` keys (``torflux``, ``alpha``, ``npol``) mean what they mean
+for VMEC. ``examples/02_linear_stellarator`` runs one QA equilibrium from all three
+files; at ``ky = 0.4`` the growth rates are 0.16762 (VMEC), 0.16712 (DESC, -0.3%)
+and 0.16710 (GVEC, -0.3%). GKX samples the equilibrium on 16 flux surfaces in the code's own
 straight-field-line angles, Fourier analyses ``R``, ``Z``, ``lambda``, ``|B|`` and
 the covariant ``B`` components in the VMEC convention, and writes a
-stellarator-symmetric WOUT in the ``*.eik.nc`` cache directory
-(``gkx.geometry.vmec_eik``). From there the VMEC bridge above produces
+stellarator-symmetric WOUT in the user cache (``$GKX_CACHE_DIR``, else
+``$XDG_CACHE_HOME/gkx`` or ``~/.cache/gkx``), keyed on the file content. From there the VMEC bridge above produces
 every coefficient, so DESC and GVEC runs use the same Boozer transform, the
 same flux-tube cut and the same equal-arc remapping as VMEC runs. GVEC runs
 with ``zeta = -phi``; the converter flips the signs of iota, the toroidal flux
@@ -330,6 +396,36 @@ formation, collisions that replenish the loss cone, and the non-Maxwellian
 background ordering those calculations require. The full derivation,
 normalizations, validation ladder, and open-lane literature are maintained in
 VMEX's ``mirror-gyrokinetics`` explanation page.
+
+A deck runs such a line through ``geometry_file``:
+``gkx.geometry.write_geometry_netcdf(geometry, path)`` writes the sampled
+profiles in the grouped layout ``load_imported_geometry_netcdf`` reads back
+unchanged, and ``model = "imported-netcdf"`` with ``boundary = "periodic"``
+runs them (``examples/16_mirror_hybrid``). ``test_mirror.py`` writes the
+analytic mirror this way and recovers the eigenvalue of the
+``model = "mirror"`` deck to 1e-6.
+
+On the zero-current racetrack of example 16 (mirror ratio 1.038 along the
+line, curvature drift negative everywhere) the ITG growth rate at
+:math:`a/L_T=6`, :math:`a/L_n=0.8` is 0.104, 0.195, 0.212 and 0.184
+:math:`v_{ti}/a` at :math:`k_y\rho_i` = 0.26, 0.52, 0.79, 1.05. At
+:math:`(N_l,N_m)=(8,16)` it is within 0.1% of :math:`(16,24)`, and 64 points
+along the line change it by at most :math:`10^{-4}`. With no gradient the
+largest real part of the full spectrum is below :math:`-10^{-5}`, and below
+:math:`2\times10^{-11}` with hypercollisions off as well. At
+:math:`a/L_T=2.49` the mode is weak (:math:`\gamma\lesssim0.04`) and is not
+converged at :math:`(24,24)`.
+
+The racetrack before the equilibrium solve (mirror ratio 1.78, sharp
+leg-to-return transitions) has a drive-free floor of 0.015-0.065 with
+hypercollisions off at :math:`(N_l,N_m)=(4,8)` to :math:`(4,12)`. It is the
+streaming-mirror discretization artifact of a modulated :math:`|B|`: it
+vanishes with the mirror term off, with a uniform :math:`|B|` or at
+:math:`N_l=1`, grows with :math:`N_l` and :math:`N_m`, and does not shrink
+with more points along the line; on the analytic mirror of the same ratio the
+growing mode sits at the grid's highest :math:`k_z`. The default
+:math:`|k_z|` hypercollisions damp it (floor :math:`-7\times10^{-4}` to
+:math:`-4\times10^{-3}`).
 
 .. image:: _static/vmex_mirror_gkx_showcase.webp
    :alt: Closed VMEX mirror field line on a solved equilibrium, its

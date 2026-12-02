@@ -192,6 +192,10 @@ class LinearParams:
     moments: tuple[tuple[int | None, int | None, float], ...] | None = None
     #: Internal beta=0 e-i rates; self-collision ``nu`` is unchanged.
     _nu_ei: tuple[float, ...] | jnp.ndarray | None = None
+    #: Static zonal potential (``ky = 0``, flux-surface constant) as one complex
+    #: coefficient per ``kx`` mode, added to ``phi`` in the nonlinear E x B bracket
+    #: only (:func:`gkx.operators.nonlinear.rhs.zonal_flow_modes`); ``None`` costs nothing.
+    zonal_flow: jnp.ndarray | None = None
 
     def species_slice(self, a: int, b: int, **overrides: Any) -> "LinearParams":
         """The parameters of species ``a:b`` of a ``moments`` run, with ``overrides``."""
@@ -283,14 +287,16 @@ class LinearParams:
             self.bpar_beta_scale,
             self.damp_ends_rate,
             self._nu_ei,
+            self.zonal_flow,
         )
         return children, (self.collision_model, self.mu_vperp_max, self.moments)
 
     @classmethod
     def tree_unflatten(cls, aux_data, children):
         return cls(
-            *children[:-1],
-            _nu_ei=children[-1],
+            *children[:-2],
+            _nu_ei=children[-2],
+            zonal_flow=children[-1],
             collision_model=aux_data[0],
             mu_vperp_max=aux_data[1],
             moments=aux_data[2],
@@ -539,6 +545,12 @@ BUILTIN_COLLISION_OPERATORS: tuple[str, ...] = (
 BLOCK_COLLISION_MODELS: tuple[str, ...] = ("landau", "sugama", "improved_sugama")
 
 
+def collisions_off(operator: str | None) -> bool:
+    """Return whether ``collision_operator`` names no collision operator at all."""
+
+    return operator is not None and str(operator).strip().lower() == "none"
+
+
 def collision_model_for(operator: str) -> str:
     """Map a ``collision_operator`` name to the cache-level ``collision_model``."""
 
@@ -555,8 +567,11 @@ def params_for_collision_operator(
     The Landau/Dougherty choice rides on ``LinearParams.collision_model`` (set
     from the deck by the runtime); the Sugama models are selected by name here
     so the ``*_from_config`` entry points cannot run Landau under a Sugama label.
+    ``"none"`` zeroes every collision rate, whatever the species ``nu``.
     """
 
+    if collisions_off(operator):
+        return replace(params, nu=jnp.zeros_like(jnp.asarray(params.nu)), _nu_ei=None)
     model = collision_model_for(str(operator))
     if model in ("sugama", "improved_sugama"):
         return replace(params, collision_model=model)
