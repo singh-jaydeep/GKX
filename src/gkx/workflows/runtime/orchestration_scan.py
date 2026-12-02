@@ -22,12 +22,14 @@ from gkx.diagnostics.modes import (
     extract_mode_time_series,
     select_ky_index,
 )
+from gkx.case_paths import warn_below_minimum_resolution
 from gkx.diagnostics.normalization import apply_diagnostic_normalization
 from gkx.geometry import apply_geometry_grid_defaults
 from gkx.parallel import independent_map
 from gkx.solvers.linear.integrators import integrate_linear_diagnostics
 from gkx.solvers.linear.krylov import KrylovConfig
 from gkx.workflows.linear import _normalize_linear_solver_name, run_runtime_linear
+from gkx.workflows.runtime.chunks import ProgressReporter
 from gkx.workflows.runtime.diagnostics import (
     _RuntimeLinearFitOptions,
     _fit_signal_key,
@@ -198,7 +200,11 @@ class _RuntimeScanOptions(_RuntimeLinearFitOptions):
 def run_runtime_scan_ky_task(task: dict[str, Any]) -> RuntimeLinearResult:
     """Run one independent ky point for ordered scan-worker execution."""
 
-    return run_runtime_linear(
+    status = task.get("status")
+    tag = f"ky={task['ky']:.4f} ({task['index'] + 1}/{task['count']})"
+    if status:
+        status(f"{tag} started")
+    res = run_runtime_linear(
         task["cfg"],
         ky_target=float(task["ky"]),
         Nl=int(task["Nl"]),
@@ -222,9 +228,14 @@ def run_runtime_scan_ky_task(task: dict[str, Any]) -> RuntimeLinearResult:
         mode_method=str(task["mode_method"]),
         fit_signal=str(task["fit_signal"]),
         show_progress=bool(task["show_progress"]),
+        status_callback=lambda _message: None,  # the scan reports per ky point
         initial_state=task.get("initial_state"),
         return_state=bool(task.get("return_state", False)),
+        warn_resolution=bool(task.get("warn_resolution", True)),
     )
+    if status:
+        status(f"{tag}: gamma={res.gamma:.6f} omega={res.omega:.6f}")
+    return res
 
 
 def _combined_ky_scan_requested(
@@ -306,6 +317,7 @@ def _scan_worker_tasks(
     solver: str,
     krylov_cfg: Any,
     options: _RuntimeScanOptions,
+    status: Callable[[str], None] | None = None,
 ) -> list[dict[str, Any]]:
     strategy = str(getattr(cfg.parallel, "strategy", "serial"))
     worker_strategy = _worker_parallel_strategy(strategy)
@@ -322,9 +334,13 @@ def _scan_worker_tasks(
             "Nm": Nm,
             "solver": solver,
             "krylov_cfg": krylov_cfg,
+            "warn_resolution": index == 0,  # one warning per scan, not one per ky
+            "index": index,
+            "count": int(ky_arr.size),
+            "status": status,
             **options.task_fields(),
         }
-        for ky in ky_arr
+        for index, ky in enumerate(ky_arr)
     ]
 
 
@@ -426,7 +442,11 @@ def _run_independent_ky_scan(
     parallel_executor: str,
     warm_policy: WarmStartPolicy,
     solver_key: str,
+    status: Callable[[str], None] | None = None,
 ) -> RuntimeLinearScanResult:
+    parallel_plan = _runtime_independent_parallel_plan(
+        cfg, problem_size=int(ky_arr.size), workers=workers, executor=parallel_executor
+    )
     tasks = _scan_worker_tasks(
         cfg,
         ky_arr,
@@ -435,9 +455,7 @@ def _run_independent_ky_scan(
         solver=solver,
         krylov_cfg=krylov_cfg,
         options=options,
-    )
-    parallel_plan = _runtime_independent_parallel_plan(
-        cfg, problem_size=int(ky_arr.size), workers=workers, executor=parallel_executor
+        status=None if parallel_plan.executor == "process" else status,
     )
     # The plan is resolved first because it can promote the worker count from
     # ``[parallel]``: warm start yields to any request for real independence
@@ -449,6 +467,10 @@ def _run_independent_ky_scan(
     )
     if refusal is None and ky_arr.size > 1:
         return _run_warm_serial_ky_scan(ky_arr, tasks, parallel_plan)
+    if status and parallel_plan.executor == "process":  # workers cannot call back
+        status(
+            f"{ky_arr.size} ky values on {parallel_plan.requested_workers} worker processes"
+        )
     results = independent_map(
         run_runtime_scan_ky_task,
         tasks,
@@ -476,6 +498,13 @@ def _batch_scan_setup(
     # nonlinear convolution dealiasing and would otherwise suppress high ky.
     grid = select_ky_grid(full_grid, full_ky_indices)
     params = build_runtime_linear_params(cfg, Nm=Nm, geom=geom)
+    warn_below_minimum_resolution(
+        Nl=Nl,
+        Nm=Nm,
+        Nz=int(grid.z.size),
+        moments=getattr(params, "moments", None),
+        nodal=getattr(params, "mu_vperp_max", None) is not None,
+    )
     terms = build_runtime_linear_terms(cfg)
     ky_indices = np.arange(ky_arr.size, dtype=int)
     nspecies = max(len([s for s in cfg.species if s.kinetic]), 1)
@@ -724,13 +753,21 @@ def run_runtime_scan(
     workers: int = 1,
     parallel_executor: str = "thread",
     warm_start: bool | None = None,
+    status_callback: Callable[[str], None] | None = None,
 ) -> RuntimeLinearScanResult:
     """Run a ky scan; ``warm_start`` overrides the case output policy.
+
+    ``show_progress`` prints a line per ky point and the integrator's timed
+    progress lines; ``status_callback`` replaces the default reporter.
 
     Coordinates serial, independent-worker, or combined-ky runtime scans.
     """
 
     ky_arr = np.asarray(ky_values, dtype=float)
+    if show_progress and status_callback is None:
+        status_callback = ProgressReporter(
+            lambda message: print(f"scan: {message}", flush=True), heartbeat=True
+        )
     cfg, Nl_use, Nm_use = _resolve_runtime_hl_dims(cfg, Nl=Nl, Nm=Nm)
     solver = cfg.run.solver or "auto" if solver is None else solver
     solver_key = _normalize_linear_solver_name(solver)
@@ -754,6 +791,8 @@ def run_runtime_scan(
         show_progress=show_progress,
     )
     if _combined_ky_scan_requested(cfg=cfg, batch_ky=batch_ky, solver_key=solver_key):
+        if status_callback is not None:
+            status_callback(f"{ky_arr.size} ky values in one batched integration")
         return _run_combined_ky_scan(
             cfg,
             ky_arr,
@@ -774,6 +813,7 @@ def run_runtime_scan(
         parallel_executor=parallel_executor,
         warm_policy=WarmStartPolicy.from_config(cfg, override=warm_start),
         solver_key=solver_key,
+        status=status_callback,
     )
 
 
@@ -885,7 +925,7 @@ def run_runtime_parameter_scan(
         point_cfg = update_config(cfg, float(value), index)
         if not isinstance(point_cfg, RuntimeConfig):
             raise TypeError("update_config must return RuntimeConfig")
-        options = dict(shared)
+        options = {"warn_resolution": index == 0, **shared}
         if point_options is not None:
             options.update(point_options(float(value), index, previous))
         if continuation or warm_start or candidate_options is not None:

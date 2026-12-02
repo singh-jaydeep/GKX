@@ -188,9 +188,7 @@ class TimeConfig:
     collision_scheme: str = "implicit"
     collision_operator: str = "landau"
     compressed_real_fft: bool = True
-    # Experimental: the explicit nonlinear step carries only the kept 2/3 (ky, kx)
-    # block and zero-pads it for the bracket transforms; same results.
-    compact_modes: bool = False
+    compact_modes: bool = True  # explicit step on the kept 2/3 block when exact
     nonlinear_dealias: bool = True
     laguerre_nonlinear_mode: str = "grid"
     # Nonlinear stop policy. "saturation" (default) ends a diagnosed run once the
@@ -268,6 +266,7 @@ class GeometryConfig:
     drift_scale: float = 1.0
     kperp2_bmag: bool = True
     bessel_bmag_power: float = 0.0
+    mirror_ratio: float = 1.0
 
     def __init__(
         self,
@@ -301,6 +300,7 @@ class GeometryConfig:
         drift_scale: float = 1.0,
         kperp2_bmag: bool = True,
         bessel_bmag_power: float = 0.0,
+        mirror_ratio: float = 1.0,
     ) -> None:
         values = {
             "model": model,
@@ -333,9 +333,22 @@ class GeometryConfig:
             "drift_scale": drift_scale,
             "kperp2_bmag": kperp2_bmag,
             "bessel_bmag_power": bessel_bmag_power,
+            "mirror_ratio": mirror_ratio,
         }
         for name, value in values.items():
             object.__setattr__(self, name, value)
+        for name in "q s_hat epsilon R0 rhoc shift akappa akappri tri tripri".split():
+            if not math.isfinite(float(values[name])):  # type: ignore[arg-type]
+                raise ValueError(f"geometry.{name} must be finite, got {values[name]}")
+        if q == 0.0:
+            raise ValueError("geometry.q must be nonzero")
+        if R0 <= 0.0:
+            raise ValueError(f"geometry.R0 must be positive, got {R0}")
+        analytic = str(model).strip().lower().replace("_", "-")
+        if analytic in {"s-alpha", "salpha", "analytic"} and not 0.0 <= epsilon < 1.0:
+            raise ValueError(f"geometry.epsilon must lie in [0, 1), got {epsilon}")
+        if analytic == "mirror" and not (mirror_ratio >= 1.0 and rhoc > 0.0):
+            raise ValueError("geometry.mirror_ratio must be >= 1 and rhoc > 0")
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -516,6 +529,20 @@ class RuntimeSpeciesConfig:
     hermite_closure: str = "hypercollision"
 
     def __post_init__(self) -> None:
+        positive = ("mass", "density", "temperature")
+        for key in ("charge", *positive, "tprim", "fprim", "nu"):
+            value = float(getattr(self, key))
+            need = " and positive" if key in positive else ""
+            need = " and nonzero" if key == "charge" else need
+            if (
+                not math.isfinite(value)
+                or (key in positive and value <= 0)
+                or (key == "charge" and value == 0)
+            ):
+                raise ValueError(
+                    f"[[species]] {self.name!r}: {key} must be finite{need}, "
+                    f"got {value}"
+                )
         for name in ("Nl", "Nm"):
             value = getattr(self, name)
             if value is not None and int(value) < 1:
@@ -545,8 +572,14 @@ class RuntimePhysicsConfig:
     adiabatic_ions: bool = False
     tau_e: float = 1.0
     beta: float = 0.0
+    exb_shear: float = 0.0
+    zonal_flow: Any = ()
     collisions: bool = True
     hypercollisions: bool = True
+
+    def __post_init__(self) -> None:
+        if isinstance(self.zonal_flow, list):  # a TOML list round-trips as a tuple
+            object.__setattr__(self, "zonal_flow", tuple(self.zonal_flow))
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -1036,8 +1069,7 @@ class RuntimeConfig:
         ):
             raise ValueError("electron_ion supports electrostatic beta=0 only")
         if (
-            self.time.collision_operator.strip().lower()
-            not in ("none", "lenard_bernstein")
+            self.time.collision_operator.strip().lower() != "lenard_bernstein"
             or self.collisions.nu_hermite != 1
             or self.collisions.nu_laguerre != 2
             or not self.physics.collisions
@@ -1068,6 +1100,9 @@ class RuntimeConfig:
             errors.append("a case needs at least one kinetic species")
         if bool(self.physics.linear) and bool(self.physics.nonlinear):
             errors.append("physics.linear and physics.nonlinear cannot both be true")
+        flow = self.physics.exb_shear != 0.0 or len(self.physics.zonal_flow)
+        if flow and not self.physics.nonlinear:
+            errors.append("exb_shear or zonal_flow needs physics.nonlinear = true")
         laguerre_sink_declared = any(
             float(getattr(self.collisions, name)) != 0.0
             for name in ("nu_hyper_l", "nu_hyper_lm")
@@ -1091,7 +1126,7 @@ class RuntimeConfig:
             and not self.geometry.vmec_file
         ):
             errors.append(
-                f"geometry.model = '{self.geometry.model}' requires geometry.vmec_file"
+                f"model = '{self.geometry.model}' requires geometry.equilibrium_file"
             )
         errors.extend(field_line_errors(self))
         if errors:

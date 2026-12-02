@@ -5,11 +5,14 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, fields as dataclass_fields, replace
 from pathlib import Path
+import threading
 import time
 from typing import Any, Callable
+import weakref
 
 import numpy as np
 
+from gkx import callbacks
 from gkx.callbacks import _format_duration
 from gkx.diagnostics import SimulationDiagnostics
 from gkx.diagnostics.metadata import ResolvedDiagnostics
@@ -41,12 +44,26 @@ def _flux_status(decision: dict[str, Any] | None) -> str:
     return f"{word}: Q={d['mean']:.3g}+-{d['sem']:.2g}"
 
 
+def _watch(ref: Any) -> None:
+    """Heartbeat loop of a :class:`ProgressReporter` that holds it only weakly."""
+
+    while (reporter := ref()) is not None and not reporter._done:
+        pause = reporter.interval
+        del reporter
+        time.sleep(pause)
+        if (reporter := ref()) is not None:
+            reporter.beat()
+
+
 class ProgressReporter:
     """Status callback of a nonlinear run that prints one progress line per ``interval`` seconds.
 
     Pass it as ``status_callback``: setup messages are printed as they come, the
     run reports through :meth:`update`, and :meth:`finish` prints the summary
     and writes the figures. ``clock`` and ``emit`` can be replaced for tests.
+    With ``heartbeat`` a daemon thread repeats the last setup message while
+    nothing else has printed for ``2.5 * interval`` seconds (compilation, a long
+    factorization); it stops when the reporter is dropped or closed.
     """
 
     def __init__(
@@ -56,22 +73,51 @@ class ProgressReporter:
         interval: float = 2.0,
         window: float = 10.0,
         clock: Callable[[], float] = time.perf_counter,
+        heartbeat: bool = False,
     ) -> None:
-        self.emit = emit or (lambda message: print(message, flush=True))
+        self._print = emit or (lambda message: print(message, flush=True))
         self.interval, self.window, self.clock = interval, window, clock
         self.start: float | None = None  # set by the first message
         self._last: float | None = None
         self._points: deque[tuple[float, float]] = deque()
+        self._seen, self._what, self._done = 0.0, "", False
+        self._heartbeat = heartbeat
+
+    def emit(self, message: str) -> None:
+        self._seen = self.clock()
+        self._print(message)
 
     def _begin(self, now: float) -> float:
         """Elapsed time counts from the first message of the solve."""
 
+        if self.start is None and self._heartbeat:
+            thread = threading.Thread(
+                target=_watch, args=(weakref.ref(self),), daemon=True
+            )
+            thread.start()
         self.start = now if self.start is None else self.start
         return self.start
 
     def __call__(self, message: str) -> None:
         self._begin(self.clock())
+        self._what = message
         self.emit(message)
+
+    def beat(self) -> None:
+        """Print a still-running line when nothing has printed for a while."""
+
+        now = self.clock()
+        idle = now - max(self._seen, callbacks._PROGRESS_LAST["wall"])
+        if self.start is not None and not self._done and idle >= 2.5 * self.interval:
+            self._seen = now
+            self._print(
+                f"{_format_duration(now - self.start)}  still running: {self._what}"
+            )
+
+    def close(self) -> None:
+        """Stop the heartbeat; the run is over."""
+
+        self._done = True
 
     def update(
         self, t: float, t_max: float, q: Any, decision: dict[str, Any] | None = None
@@ -93,6 +139,7 @@ class ProgressReporter:
         ):
             return
         self._last = now
+        callbacks._PROGRESS_LAST["wall"] = time.perf_counter()  # replaces a step line
         (w0, t0), rate = pts[0], 0.0
         if t > t0:
             rate = (t - t0) / max(now - w0, 1e-12)
@@ -107,6 +154,7 @@ class ProgressReporter:
     def finish(self, result: Any, plot: Any = None, *, ky: Any = None) -> None:
         """Print the run summary; write the figures at ``plot`` (a path stem) if given."""
 
+        self.close()
         sat = result.saturation or {}
         diag = result.diagnostics
         t = np.asarray(result.t, dtype=float)
@@ -295,6 +343,7 @@ def run_adaptive_runtime_chunk_loop(
     state_chunk = None
     t_elapsed = 0.0
     stalled = 0
+    rejected, chain_residual = 0, None
     stride = _effective_diagnostics_stride(diagnostics_stride)
     # Preserve the global stride phase across chunks.
     samples_seen = 0
@@ -317,7 +366,7 @@ def run_adaptive_runtime_chunk_loop(
     for chunk in range(max_chunks):
         remaining_time = max(float(t_max) - t_elapsed, 0.0)
         _t_chunk, diag_chunk, state_chunk, fields_final = integrate_chunk(
-            False, remaining_time
+            show_progress, remaining_time
         )
         chunk_index = chunk + 1
         diag_chunk = _chunk_diagnostics_to_host(diag_chunk)
@@ -333,6 +382,9 @@ def run_adaptive_runtime_chunk_loop(
         terminal = np.flatnonzero(np.asarray(diag_chunk.t) >= float(t_max) - time_tol)
         if terminal.size:
             diag_chunk = slice_runtime_diagnostics(diag_chunk, int(terminal[0]) + 1)
+        rejected += int(np.sum(np.asarray(diag_chunk.dt_t) == 0.0))
+        if diag_chunk.chain_residual is not None:
+            chain_residual = diag_chunk.chain_residual
         validate_finite_runtime_diagnostics(
             diag_chunk, label=f"adaptive {label} chunk {chunk_index}"
         )
@@ -419,7 +471,11 @@ def run_adaptive_runtime_chunk_loop(
 
     if spill_dir is not None:
         diag_chunks = [_load_spilled_chunk(path) for path in spill_paths]
-    diag = concat_runtime_diagnostics(diag_chunks)
+    diag = replace(
+        concat_runtime_diagnostics(diag_chunks),
+        rejected_steps=rejected,
+        chain_residual=chain_residual,
+    )
     if fields_final is None:
         raise RuntimeError(f"adaptive {label} runtime did not produce final fields")
     return AdaptiveChunkResult(

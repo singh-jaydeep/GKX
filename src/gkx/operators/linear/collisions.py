@@ -544,9 +544,14 @@ def _landau_pair_frequency(nu: Any, density: Any, charge: Any, ns: int, dtype: A
     return rate[:, None] * weight[None, :] / weight[:, None]
 
 
-#: Largest moment count ``Ns Nl Nm`` for which :meth:`LandauBlocks.apply` uses
-#: the composed dense matrix; above it the block-sparse factors save flops.
-_LANDAU_DENSE_MAX = 128
+_HIGHEST = jax.lax.Precision.HIGHEST
+# Largest slot count ``k = s Nl Nm`` applied as one dense matrix. Measured in
+# float32, rebuild included: on one A4000 at 49 x 96 x 48 points the dense
+# product is 6.4x faster than the blocks at k = 32, 5.8x at 72, 2.4x at 768,
+# 1.6x at 1536 (25 x 48 x 48 points) and within 4% at 2048; on a 36-core CPU
+# at 33 x 64 x 48 points it is 4.2x to 6.7x faster for k = 32 to 256 and 4.3x
+# at 768.
+DENSE_LANDAU_SLOTS = 1536
 
 
 @jax.tree_util.register_pytree_node_class
@@ -597,31 +602,36 @@ class LandauBlocks:
     def apply(self, hamiltonian: jnp.ndarray, **frequencies: Any) -> jnp.ndarray:
         """Apply the operator to the ``(s, l, m, ...)`` response ``H``.
 
-        Up to ``_LANDAU_DENSE_MAX`` moments in all, the blocks are first composed
-        into the dense ``(s l m) x (s l m)`` matrix and applied as one product:
-        the operator then reads and writes the state once instead of once per
-        block batch, which dominates its cost at small moment counts.
+        With ``k = s Nl Nm`` velocity slots, the blocks applied to the ``k``
+        unit vectors give the dense ``k x k`` operator, and one real matrix
+        product applies it at every point. That is faster than the batched
+        block products while ``k <= DENSE_LANDAU_SLOTS`` (see there) and there
+        are more points than slots. The matrix is rebuilt on every call rather
+        than cached: building it is one block application to ``k`` columns,
+        ``k / points`` of the work on the state, and the frequencies it
+        depends on may be traced.
         """
 
         state = jnp.asarray(hamiltonian)
         ns, nl, nm = map(int, state.shape[:3])
-        if ns * nl * nm <= _LANDAU_DENSE_MAX and state.ndim > 3:
-            n = ns * nl * nm
-            dtype = jnp.real(state).dtype
-            eye = jnp.eye(n, dtype=dtype).reshape(ns, nl, nm, n)
-            dense = self._apply_blocks(eye, **frequencies).reshape(n, n)
-            out = jnp.matmul(
-                dense.astype(state.dtype),
-                state.reshape(n, -1),
-                precision=jax.lax.Precision.HIGHEST,
-            )
-            return out.reshape(state.shape)
-        return self._apply_blocks(state, **frequencies)
+        k = ns * nl * nm
+        if k > DENSE_LANDAU_SLOTS or k >= int(np.prod(state.shape[3:])):
+            return self._apply_blocks(state, **frequencies)
+        dtype = jnp.real(state).dtype
+        unit = jnp.eye(k, dtype=dtype).reshape(ns, nl, nm, k)
+        dense = self._apply_blocks(unit, **frequencies).reshape(k, k)
 
-    def _apply_blocks(self, hamiltonian: jnp.ndarray, **frequencies: Any) -> jnp.ndarray:
-        """Apply the operator through its block-sparse factors."""
+        def product(part: jnp.ndarray) -> jnp.ndarray:
+            flat = part.reshape(k, -1)
+            return jnp.matmul(dense, flat, precision=_HIGHEST).reshape(state.shape)
 
-        state = jnp.asarray(hamiltonian)
+        if jnp.iscomplexobj(state):  # two real products, as in the block path
+            return jax.lax.complex(product(state.real), product(state.imag))
+        return product(state)
+
+    def _apply_blocks(self, state: jnp.ndarray, **frequencies: Any) -> jnp.ndarray:
+        """The batched block products ``T B T^T`` on a ``(s, l, m, ...)`` array."""
+
         ns, nl, nm = map(int, state.shape[:3])
         dtype = jnp.real(state).dtype
         # Real and imaginary parts as two real products; XLA otherwise promotes

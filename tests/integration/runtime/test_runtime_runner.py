@@ -70,6 +70,11 @@ from gkx.workflows.runtime.chunks import (
     run_adaptive_runtime_chunk_loop,
 )
 from gkx.workflows.runtime.commands import run_linear_case, run_nonlinear_case
+from gkx.workflows.runtime.diagnostic_arrays import (
+    concat_runtime_diagnostics,
+    slice_runtime_diagnostics,
+    stride_runtime_diagnostics,
+)
 from gkx.config import (
     PARALLEL_STRATEGIES,
     RuntimeCollisionConfig,
@@ -2598,6 +2603,26 @@ def test_combined_ky_on_its_fall_through_axis_still_reaches_the_worker() -> None
     np.testing.assert_array_equal(dispatched.omega, serial.omega)
 
 
+def test_a_process_scan_says_what_it_runs(monkeypatch) -> None:
+    """Worker processes cannot report, so the scan names the work before it waits."""
+
+    import gkx.workflows.runtime.orchestration_scan as scan
+
+    point = SimpleNamespace(gamma=0.1, omega=0.2, quasilinear=None)
+    monkeypatch.setattr(scan, "independent_map", lambda _fn, tasks, **_kw: [point] * 2)
+    lines: list[str] = []
+    run_runtime_scan(
+        _base_runtime_cfg(),
+        ky_values=[0.2, 0.4],
+        Nl=2,
+        Nm=4,
+        workers=2,
+        parallel_executor="process",
+        status_callback=lines.append,
+    )
+    assert lines == ["2 ky values on 2 worker processes"]
+
+
 def test_run_runtime_scan_parallel_config_batch_rejects_non_ky_axis() -> None:
     cfg = replace(
         _ion_cfg(),
@@ -2983,11 +3008,20 @@ def test_run_adaptive_runtime_chunk_loop_keeps_exact_terminal_sample_with_stride
     np.testing.assert_allclose(np.asarray(result.fields.phi), [2.0 + 0.0j])
 
 
-def test_run_adaptive_runtime_chunk_loop_rejects_horizon_overshoot() -> None:
-    with pytest.raises(RuntimeError, match="must honor remaining_time"):
+@pytest.mark.parametrize(
+    ("t_end", "t_max", "match"),
+    [(0.8, 1.2, "must honor remaining_time"), (0.0, 1.0, "made no time-step progress")],
+    ids=["horizon_overshoot", "stalled_time_progress"],
+)
+def test_run_adaptive_runtime_chunk_loop_rejects_bad_chunk_time(
+    t_end: float, t_max: float, match: str
+) -> None:
+    with pytest.raises(RuntimeError, match=match):
         run_adaptive_runtime_chunk_loop(
-            integrate_chunk=lambda _show_progress, _remaining_time: _chunk([0.8], 1.0),
-            t_max=1.2,
+            integrate_chunk=lambda _show_progress, _remaining_time: _chunk(
+                [t_end], 1.0 if t_end else 0.0
+            ),
+            t_max=t_max,
             chunk_steps=8,
             label="test",
         )
@@ -3006,12 +3040,153 @@ def test_run_adaptive_runtime_chunk_loop_retries_a_rejected_only_chunk() -> None
     np.testing.assert_allclose(np.asarray(result.state), [2.0])
 
 
-def test_run_adaptive_runtime_chunk_loop_rejects_stalled_time_progress() -> None:
-    with pytest.raises(RuntimeError, match="made no time-step progress"):
+def test_run_adaptive_runtime_chunk_loop_counts_rejected_steps_before_striding() -> (
+    None
+):
+    # A rejected rk4-pi step records dt = 0; striding keeps every other sample, so
+    # the count has to come from the unstrided chunk.
+    def chunk(times, dts, value):
+        t, diag, state, fields = _chunk(times, value)
+        return t, replace(diag, dt_t=np.asarray(dts)), state, fields
+
+    chunks = iter(
+        [
+            chunk([0.2, 0.2, 0.4, 0.4], [0.2, 0.0, 0.2, 0.0], 1.0),
+            chunk([0.2, 0.2, 0.4], [0.2, 0.0, 0.2], 2.0),
+        ]
+    )
+    result = run_adaptive_runtime_chunk_loop(
+        integrate_chunk=lambda _show_progress, _remaining_time: next(chunks),
+        t_max=0.8,
+        chunk_steps=4,
+        label="test",
+        diagnostics_stride=2,
+    )
+    assert int(result.diagnostics.rejected_steps) == 3
+    assert len(np.asarray(result.diagnostics.dt_t)) < 7
+
+
+def _chunk_with_dt(times, dts, value):
+    t, diag, state, fields = _chunk(times, value)
+    return t, replace(diag, dt_t=np.asarray(dts)), state, fields
+
+
+def _count_rejected(chunks, t_max=0.4):
+    chunks = iter(chunks)
+    return run_adaptive_runtime_chunk_loop(
+        integrate_chunk=lambda _show_progress, _remaining_time: next(chunks),
+        t_max=t_max,
+        chunk_steps=4,
+        label="test",
+    ).diagnostics
+
+
+@pytest.mark.parametrize(
+    ("chunks", "expected"),
+    [
+        # No rejection: the field is present and 0.
+        ([_chunk_with_dt([0.2, 0.4], [0.2, 0.2], 1.0)], 0),
+        # A chunk of rejected steps only, then an accepted one: counted, not lost.
+        (
+            [
+                _chunk_with_dt([0.0, 0.0], [0.0, 0.0], 1.0),
+                _chunk_with_dt([0.2, 0.4], [0.2, 0.2], 2.0),
+            ],
+            2,
+        ),
+        # The count accumulates across chunks.
+        (
+            [
+                _chunk_with_dt([0.2, 0.2], [0.2, 0.0], 1.0),
+                _chunk_with_dt([0.2, 0.4], [0.0, 0.2], 2.0),
+            ],
+            2,
+        ),
+    ],
+)
+def test_adaptive_chunk_loop_rejected_count_edge_cases(chunks, expected) -> None:
+    diag = _count_rejected(chunks)
+    assert int(diag.rejected_steps) == expected
+    # A second run (a restart) starts its own count: nothing carries over.
+    again = _count_rejected([_chunk_with_dt([0.2, 0.4], [0.2, 0.2], 3.0)])
+    assert int(again.rejected_steps) == 0
+
+
+def _with_status(times, rejected, residual):
+    return replace(_diag(times), rejected_steps=rejected, chain_residual=residual)
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        lambda d: slice_runtime_diagnostics(d, 2),
+        lambda d: stride_runtime_diagnostics(d, stride=2),
+        lambda d: concat_runtime_diagnostics([d]),
+    ],
+    ids=["slice", "stride", "concat"],
+)
+def test_runtime_diagnostics_transforms_keep_the_step_status(transform) -> None:
+    out = transform(_with_status([0.1, 0.2, 0.3, 0.4], 3, 2.0e-3))
+    assert (int(out.rejected_steps), float(out.chain_residual)) == (3, 2.0e-3)
+
+
+@pytest.mark.parametrize(
+    ("chunks", "expected"),
+    [
+        # Checkpoint chunks of one run: counts add, the worst residual stands.
+        ([(2, 1.0e-9), (3, 2.0e-3)], (5, 2.0e-3)),
+        ([(2, 2.0e-3), (3, 1.0e-9)], (5, 2.0e-3)),
+        # A history loaded from a file carries neither: only this leg is reported.
+        ([(None, None), (3, 2.0e-3)], (3, 2.0e-3)),
+        ([(None, None), (None, None)], (None, None)),
+        # A residual that is NaN in any chunk is NaN for the run.
+        ([(1, float("nan")), (1, 1.0e-9)], (2, float("nan"))),
+    ],
+)
+def test_concatenated_chunks_add_rejected_steps_and_keep_the_worst_residual(
+    chunks, expected
+) -> None:
+    out = concat_runtime_diagnostics(
+        [_with_status([0.1 * (i + 1)], *pair) for i, pair in enumerate(chunks)]
+    )
+    rejected, residual = expected
+    assert out.rejected_steps == rejected
+    if residual is None:
+        assert out.chain_residual is None
+    elif np.isnan(residual):
+        assert np.isnan(out.chain_residual)
+    else:
+        assert out.chain_residual == pytest.approx(residual)
+
+
+def test_a_single_chunk_run_keeps_the_chain_residual_through_the_terminal_slice() -> (
+    None
+):
+    # The only chunk reaches t_max, so it is sliced at the terminal sample; the
+    # residual measured when the factor was built must survive the slice.
+    result = run_adaptive_runtime_chunk_loop(
+        integrate_chunk=lambda _p, _r: (
+            np.asarray([0.2, 0.4]),
+            _with_status([0.2, 0.4, 0.6], None, 2.0e-3),
+            np.asarray([1.0]),
+            FieldState(phi=np.asarray([1.0 + 0.0j])),
+        ),
+        t_max=0.4,
+        chunk_steps=4,
+        label="test",
+    )
+    assert float(result.diagnostics.chain_residual) == pytest.approx(2.0e-3)
+    assert int(result.diagnostics.rejected_steps) == 0
+
+
+def test_adaptive_chunk_loop_gives_up_when_every_step_is_rejected() -> None:
+    # Every step rejected until the step floor: the loop raises instead of spinning,
+    # so no summary (and no count) is written for a run that never advanced.
+    with pytest.raises(RuntimeError, match="no time-step progress"):
         run_adaptive_runtime_chunk_loop(
-            integrate_chunk=lambda _show_progress, _remaining_time: _chunk([0.0], 0.0),
-            t_max=1.0,
-            chunk_steps=8,
+            integrate_chunk=lambda _p, _r: _chunk_with_dt([0.0], [0.0], 1.0),
+            t_max=0.4,
+            chunk_steps=1,
             label="test",
         )
 
@@ -3097,13 +3272,13 @@ def _stop_policy_inputs(*, steps: int, diagnostics_on: bool = True):
 
 def test_saturation_stop_condition_defaults_on_for_diagnosed_nonlinear_runs() -> None:
     cfg, ctx, policy = _stop_policy_inputs(steps=4000)
-    # Use a long horizon so short-run clipping cannot lower the saturation floor.
-    cfg = replace(cfg, time=replace(cfg.time, t_max=1000.0))
 
     assert cfg.time.run_to == "saturation"
     stop = _saturation_stop_condition(cfg, ctx, policy)
     assert stop is not None
-    time = np.arange(0.0, 100.0, 0.5)
+    # The floor follows the default horizon: min(800, 0.95 * t_max) = 95 at t_max = 100
+    # (make_saturation_check), so a trace that ends before it is too short.
+    time = np.arange(0.0, 0.9 * cfg.time.t_max, 0.5)
     decision = stop(time, np.ones_like(time), False)
     assert decision["status"] == "too_short" and decision["stop"] is False
     # At the cap the verdict is reported with its reason, and the run ends.
@@ -3364,6 +3539,76 @@ def test_restart_gate_append_on_restart_preserves_full_history(tmp_path: Path) -
         rtol=1.0e-6,
         atol=1.0e-8,
     )
+
+
+@pytest.mark.parametrize(("method", "fixed_dt"), [("rk3", True), ("rk4-pi", False)])
+def test_resume_with_same_deck_stops_at_absolute_t_max(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], method: str, fixed_dt: bool
+) -> None:
+    """``t_max`` is the end time of a resumed run, not a further interval.
+
+    A run to t = 5 resumed with the same deck and t_max = 10 ends at t = 10;
+    a further call has nothing left to run. Tolerance: half a step, so that
+    the round-off of a split fixed-step end time (9.99999999999998 against
+    10.000000000000007 uninterrupted) neither adds nor drops a step.
+    """
+
+    pytest.importorskip("netCDF4")
+    out_path = tmp_path / "resume.out.nc"
+    dt = 0.1
+    cfg = _restart_base_cfg()
+    cfg = replace(
+        cfg,
+        time=replace(
+            cfg.time,
+            t_max=5.0,
+            dt=dt,
+            dt_max=dt,
+            method=method,
+            fixed_dt=fixed_dt,
+            run_to="t_max",
+        ),
+        output=RuntimeOutputConfig(
+            path=str(out_path), restart_if_exists=True, append_on_restart=True
+        ),
+    )
+    run = dict(ky_target=0.2, kx_target=0.0, Nl=4, Nm=6, diagnostics=True)
+
+    first, _ = run_runtime_nonlinear_with_artifacts(cfg, out=out_path, **run)
+    assert abs(float(np.asarray(first.t)[-1]) - 5.0) <= 0.5 * dt
+
+    cfg = replace(cfg, time=replace(cfg.time, t_max=10.0))
+    second, _ = run_runtime_nonlinear_with_artifacts(cfg, out=out_path, **run)
+    t_end = float(np.asarray(second.t)[-1])
+    assert abs(t_end - 10.0) <= 0.5 * dt, f"resumed run ended at t = {t_end!r}"
+    saved = np.asarray(load_nonlinear_netcdf_diagnostics(out_path).t)
+    assert abs(float(saved[-1]) - 10.0) <= 0.5 * dt
+
+    capsys.readouterr()
+    third, paths = run_runtime_nonlinear_with_artifacts(cfg, out=out_path, **run)
+    assert paths == {} and third.diagnostics is None
+    assert "nothing to run" in capsys.readouterr().out
+    assert np.asarray(load_nonlinear_netcdf_diagnostics(out_path).t).size == saved.size
+
+
+def test_resumed_saturation_check_keeps_the_absolute_horizon() -> None:
+    """A run resumed at t = 900 with t_max = 1000 keeps the floor and window of
+    the uninterrupted run (shortest window 250), so a flat 100-long tail is not
+    called saturated; checked against the remaining interval it would be."""
+
+    from gkx.workflows.nonlinear import _saturation_check
+
+    base = _base_runtime_cfg()
+    full = replace(base, time=replace(base.time, t_max=1000.0, run_to="saturation"))
+    left = replace(full, time=replace(full.time, t_max=100.0))  # as the runner resumes
+    t = np.linspace(0.0, 100.0, 401)
+    q = np.random.default_rng(0).lognormal(0.0, 0.1, t.size)
+
+    resumed = _saturation_check(left, (900.0, 1000.0))(t, q, True)
+    uninterrupted = _saturation_check(full)(t + 900.0, q, True)
+    assert not resumed["saturated"]
+    assert resumed["status"] == uninterrupted["status"]
+    assert _saturation_check(left)(t, q, True)["saturated"]
 
 
 def _linked_intake_cfg(boundary: str) -> RuntimeConfig:
@@ -3642,7 +3887,10 @@ def test_zero_species_nu_admits_declared_custom_collisions() -> None:
 
     def cfg(on):
         physics = NS(electromagnetic=False, collisions=on, hypercollisions=False)
-        return NS(physics=physics, species=(NS(nu=0.0),), terms=LinearTerms())
+        time = NS(collision_operator="landau")
+        return NS(
+            physics=physics, species=(NS(nu=0.0),), terms=LinearTerms(), time=time
+        )
 
     builtin = build_runtime_linear_terms(cfg(True))
     custom = build_runtime_linear_terms(cfg(True), custom_collisions=True)
@@ -3707,6 +3955,84 @@ def test_runtime_imex_chunks_share_one_scan_and_end_on_a_short_final_chunk() -> 
     )
     assert short.t[-1] == pytest.approx(2.0)
     assert np.isfinite(short.state).all()
+    # The factor's build residual and the rejected count reach the chunked summary.
+    assert short.summary()["status"] == "ok"
+    assert short.summary()["chain_factor_residual"] < 1.0e-6
+    assert short.summary()["rejected_steps"] == 0
+
+
+def test_chain_imex_accepted_above_the_float64_gate_is_reported_uncertified(
+    monkeypatch,
+) -> None:
+    # The Cyclone adiabatic-electron deck of the numerics report (examples/01, Nx 4,
+    # linked): float64 refuses the chain factor at dt 0.025 (structural residual 4.6e-2
+    # on the full deck, 2.6e-2 on this reduced box); float32 accepts it under its 5e-2
+    # gate. The reduced box is built under the float32 gate, so the run is accepted and
+    # must say the residual is above the float64 gate.
+    from gkx.solvers.nonlinear import imex
+
+    build = imex.build_chain_implicit_linear
+    monkeypatch.setattr(
+        imex,
+        "build_chain_implicit_linear",
+        lambda *a, **k: build(*a, **{**k, "check_tol": 5.0e-2}),
+    )
+    cfg, _ = load_runtime_from_toml(REPO_ROOT / "examples/01_linear_tokamak/case.toml")
+    cfg = replace(
+        cfg,
+        grid=replace(cfg.grid, Nx=4, Nz=8, ntheta=4),
+        terms=replace(cfg.terms, nonlinear=0.0),
+        physics=replace(cfg.physics, nonlinear=True, linear=False),
+        time=replace(
+            cfg.time,
+            method="imex-ark3",
+            dt=0.025,
+            dt_max=0.025,
+            fixed_dt=True,
+            t_max=0.1,
+            run_to="t_max",
+        ),
+    )
+    summary = run_runtime_nonlinear(cfg, steps=4, Nl=2, Nm=4).summary()
+    assert 1.0e-6 < summary["chain_factor_residual"] < 5.0e-2
+    assert summary["status"] == "uncertified"
+    assert summary["rejected_steps"] == 0
+
+
+@pytest.mark.parametrize("floor", [0.03, 0.0])
+def test_refused_imex_retries_smaller_then_falls_back_and_says_so(
+    monkeypatch, floor
+) -> None:
+    # A factor refused at the deck's first step (float32, large dt) is retried at
+    # dt/4, dt/16 and only then replaced by rk4-pi, with a warning and the stepper
+    # that ran in the summary. 0.1 -> 0.025 passes the floor; 0.0 refuses all.
+    from gkx.workflows import nonlinear as workflow
+
+    cfg, _ = load_runtime_from_toml(
+        REPO_ROOT / "examples/05_kinetic_electrons/case.toml"
+    )
+    cfg = uniform_moments(cfg)
+    cfg = replace(cfg, grid=replace(cfg.grid, Nx=4, Ny=4, Nz=8))
+    time = replace(cfg.time, t_max=0.1, dt_max=0.1, damp_ends_rate=0.1, run_to="t_max")
+    original, seen = workflow._run_diagnostics, []
+
+    def refuse(cfg, ctx, policy, **kw):
+        seen.append((kw["method"], ctx.dt))
+        if kw["method"] == "imex-ark3" and ctx.dt > floor:
+            raise ValueError("structured implicit factor residual 1e+00 > 5e-02")
+        return original(cfg, ctx, policy, **kw)
+
+    monkeypatch.setattr(workflow, "_run_diagnostics", refuse)
+    request = replace(cfg, time=replace(time, method="imex-ark3"))
+    if floor:
+        result = run_runtime_nonlinear(request, Nl=2, Nm=4)
+    else:
+        with pytest.warns(RuntimeWarning, match="using rk4-pi"):
+            result = run_runtime_nonlinear(request, Nl=2, Nm=4)
+    steppers = [m for m, _ in seen]
+    assert steppers[0] == "imex-ark3"
+    assert result.summary()["integrator"] == ("imex-ark3" if floor else "rk4-pi")
+    assert steppers.count("imex-ark3") == (2 if floor else 3)
 
 
 def _collision_interval_cfg() -> RuntimeConfig:

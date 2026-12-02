@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,7 @@ from gkx.workflows.runtime.diagnostic_arrays import (
     timestep_cost_payload,
     validate_finite_runtime_diagnostics,
 )
+from gkx.diagnostics_contract import step_status_payload
 from gkx.solvers.linear.implicit import implicit_solve_payload
 from gkx.solvers.linear.krylov import eigen_status_payload
 
@@ -585,6 +587,7 @@ def _nonlinear_summary(result: Any) -> dict[str, Any]:
                 "n_samples": int(np.asarray(diag.t).size),
                 "t_last": _last_or_zero(diag.t),
                 "dt_mean": float(np.asarray(diag.dt_mean)),
+                **step_status_payload(diag),
                 "gamma_last": _last_or_zero(diag.gamma_t),
                 "omega_last": _last_or_zero(diag.omega_t),
                 "Wg_last": _last_or_zero(diag.Wg_t),
@@ -729,7 +732,7 @@ def _expand_netcdf_restart_state_to_full_positive_ky(
         raise ValueError(
             f"restart Nkx={nakx} does not match nx_full={nx_full} (expected {expected_nakx})"
         )
-    out = np.zeros((nspec, nl, nm, nyc_full, int(nx_full), nz), dtype=np.complex64)
+    out = np.zeros((nspec, nl, nm, nyc_full, int(nx_full), nz), dtype=state.dtype)
     out[..., :naky, _dealiased_kx_indices(int(nx_full)), :] = state
     return out
 
@@ -750,7 +753,7 @@ def _expand_netcdf_restart_state_full_ky(
         raise ValueError(
             f"restart Nkx={nakx} does not match nx_full={nx_full} (expected {expected_nakx})"
         )
-    out = np.zeros((nspec, nl, nm, int(ny_full), int(nx_full), nz), dtype=np.complex64)
+    out = np.zeros((nspec, nl, nm, int(ny_full), int(nx_full), nz), dtype=state.dtype)
     out[..., _dealiased_kx_indices(int(nx_full)), :] = state
     return out
 
@@ -759,6 +762,9 @@ def write_netcdf_restart_state(
     path: str | Path, state: ArrayLike, *, ny_full: int | None = None
 ) -> Path:
     """Write a restart state in flat complex64 restart layout.
+
+    A ``complex128`` state is written as ``complex128``, twice the bytes, which
+    the reader tells apart by size.
 
     The file carries no header, so the reader tells its two accepted forms
     apart by size alone: ``Ny`` stored ``ky`` rows is GKX's own state order,
@@ -778,13 +784,34 @@ def write_netcdf_restart_state(
     already holds a two-sided state does.
     """
 
-    arr = np.asarray(state, dtype=np.complex64)
+    arr = np.asarray(state)
+    arr = arr.astype(np.complex128 if arr.dtype == np.complex128 else np.complex64)
     if ny_full is not None and is_half(int(arr.shape[KY_AXIS]), int(ny_full)):
-        arr = np.asarray(to_full(arr, ny_full=int(ny_full)), dtype=np.complex64)
+        arr = np.asarray(to_full(arr, ny_full=int(ny_full)), dtype=arr.dtype)
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     arr.tofile(out)
     return out
+
+
+def load_netcdf_restart_dt(path: str | Path) -> float | None:
+    """Return the adaptive controller's next step stored in a restart file.
+
+    ``None`` for a file without it (written elsewhere or by an earlier version), which
+    resume from the deck's first step as before, and for a stored value that is not a
+    finite positive step (the resumed run's CFL limit then sets the first step).
+    A finite step above the CFL limit is kept: the controller takes the smaller.
+    """
+
+    if Path(path).suffix.lower() != ".nc":
+        return None
+    from netCDF4 import Dataset
+
+    with Dataset(Path(path), "r") as root:
+        if "dt_next" not in root.variables:
+            return None
+        dt = float(root.variables["dt_next"][...])
+    return dt if math.isfinite(dt) and dt > 0.0 else None
 
 
 def load_netcdf_restart_state(
@@ -817,12 +844,14 @@ def load_netcdf_restart_state(
         _validate_netcdf_schema_version(root)
         if "G" not in root.variables:
             raise ValueError(f"restart file {path} does not contain variable 'G'")
-        raw = np.asarray(root.variables["G"][:], dtype=float)
+        g_var = root.variables["G"]
+        cdtype = np.complex128 if g_var.dtype == np.float64 else np.complex64
+        raw = np.asarray(g_var[:], dtype=float)
     if raw.ndim != 7 or raw.shape[-1] != 2:
         raise ValueError(f"unexpected NetCDF restart G shape {raw.shape}")
     state_active = raw[..., 0] + 1j * raw[..., 1]
     state_active = np.asarray(
-        np.transpose(state_active, (0, 2, 1, 5, 4, 3)), dtype=np.complex64
+        np.transpose(state_active, (0, 2, 1, 5, 4, 3)), dtype=cdtype
     )
     if state_active.shape[:3] != (int(nspecies), int(Nl), int(Nm)):
         raise ValueError(
@@ -991,6 +1020,7 @@ __all__ = [
     "_write_csv",
     "_write_json",
     "_write_state",
+    "load_netcdf_restart_dt",
     "load_netcdf_restart_state",
     "load_nonlinear_netcdf_diagnostics",
     "validate_finite_array",

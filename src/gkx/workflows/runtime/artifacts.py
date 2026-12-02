@@ -14,6 +14,7 @@ from gkx.artifacts.io import (
     _is_netcdf_output_target,
     _netcdf_bundle_base,
     _nonlinear_summary,
+    _require_netcdf4,
     _resolve_restart_path,
     _write_json,
     load_nonlinear_netcdf_diagnostics,
@@ -298,6 +299,7 @@ def resolve_nonlinear_artifact_policy(
     restart_to = None
     if netcdf_output_target:
         assert out_path is not None
+        _require_netcdf4()  # before the run, not when it ends
         restart_from = _resolve_restart_path(out_path, cfg, for_write=False)
         restart_to = _resolve_restart_path(out_path, cfg, for_write=True)
     resume_requested = (
@@ -414,6 +416,7 @@ def _load_restart_history(
         policy.netcdf_output_target
         and resume_requested
         and bool(getattr(cfg.output, "append_on_restart", True))
+        and cfg.physics.exb_shear == 0.0  # a sheared run records no resolved spectra
     ):
         return None, False
     assert policy.out_path is not None
@@ -438,17 +441,19 @@ def _next_runtime_chunk_steps(
 
 
 def _advance_restart_run_config(cfg: Any, restart_to: Path | None) -> Any:
-    """Return the config for the next checkpoint chunk."""
+    """Return the config for the next checkpoint chunk.
+
+    The next chunk starts from the previous chunk's state, handed over in
+    memory, so the config names no ``init_file``: the restart file is written
+    as a side effect and never read back between chunks.
+    """
 
     if restart_to is None:
         return cfg
     return replace(
         cfg,
         init=replace(
-            cfg.init,
-            init_file=str(restart_to),
-            init_file_scale=1.0,
-            init_file_mode="replace",
+            cfg.init, init_file=None, init_file_scale=1.0, init_file_mode="replace"
         ),
     )
 
@@ -527,6 +532,9 @@ def _run_runtime_nonlinear_chunk(
     options: _NonlinearArtifactRunOptions,
     chunk_steps: int | None,
     progress: tuple[float, float] | None = None,
+    initial_state: Any = None,
+    initial_dt: float | None = None,
+    warn_resolution: bool = True,
 ) -> RuntimeNonlinearResult:
     """Run one chunk and include compilation in its measured wall time."""
 
@@ -546,9 +554,12 @@ def _run_runtime_nonlinear_chunk(
         diagnostics=options.diagnostics,
         resolved_diagnostics=bool(cfg_run.output.resolved_diagnostics),
         return_state=policy.netcdf_output_target,
+        initial_state=initial_state,
+        initial_dt=initial_dt,
         show_progress=options.show_progress,
         status_callback=options.status_callback,
         _progress=progress,
+        warn_resolution=warn_resolution,
     )
     wall_seconds = max(time.perf_counter() - wall_start, 0.0)
     validate_finite_runtime_result(result_chunk, label="nonlinear runtime chunk")
@@ -614,8 +625,10 @@ def _run_artifact_checkpoint_loop(
     progress_t_max = time_offset + (
         float(remaining_steps) * float(options.dt or cfg.time.dt)
         if remaining_steps is not None
-        else float(cfg.time.t_max)
+        else float(cfg_run.time.t_max)
     )
+    carried_state = None
+    carried_dt = None
     while True:
         chunk_steps = _next_runtime_chunk_steps(
             remaining_steps=remaining_steps,
@@ -626,6 +639,9 @@ def _run_artifact_checkpoint_loop(
             policy=policy,
             options=options,
             chunk_steps=chunk_steps,
+            initial_state=carried_state,
+            initial_dt=carried_dt,
+            warn_resolution=result_final is None,
             progress=(time_offset, progress_t_max)
             if policy.diagnostics_on
             and (options.show_progress or cfg.time.diagnostics_interval is not None)
@@ -666,6 +682,8 @@ def _run_artifact_checkpoint_loop(
             remaining_steps=remaining_steps,
             time_offset=time_offset,
         )
+        carried_state = result_chunk.state
+        carried_dt = result_chunk.dt_next
         saturation = getattr(result_chunk, "saturation", None)
         if stop or bool(saturation and saturation.get("saturated")):
             break
@@ -725,6 +743,23 @@ def run_runtime_nonlinear_with_artifacts(
         policy,
         resume_requested=resume_requested,
     )
+    t_history = np.asarray([] if cumulative_diag is None else cumulative_diag.t)
+    if steps is None and t_history.size and float(t_history[-1]) > 0.0:
+        # t_max is the end time on the appended history's axis; only an explicit
+        # step count is relative. Half a step absorbs restart-time round-off.
+        dt_run = float(cfg.time.dt if dt is None else dt)
+        t_left = float(cfg.time.t_max) - float(t_history[-1])
+        if t_left < 0.5 * dt_run:
+            (status_callback or print)(
+                f"t = {float(t_history[-1]):.6g} already reaches "
+                f"t_max = {float(cfg.time.t_max):.6g}; nothing to run "
+                "(raise t_max or pass steps to continue)"
+            )
+            return RuntimeNonlinearResult(t=t_history, diagnostics=None), {}
+        if bool(cfg.time.fixed_dt):
+            policy = replace(policy, remaining_steps=round(t_left / dt_run))
+        else:
+            cfg_run = replace(cfg_run, time=replace(cfg_run.time, t_max=t_left))
     return _run_artifact_checkpoint_loop(
         cfg,
         cfg_run,
